@@ -92,7 +92,7 @@ pub(super) fn validate_artifact(item: &Artifact) -> Result<(), String> {
                     (parts[0], parts[1]),
                     ("ggerganov", "whisper.cpp")
                         | ("ggml-org", "whisper-vad")
-                        | ("tencent", "Hy-MT2-1.8B-GGUF" | "Hy-MT2-7B-GGUF")
+                        | ("tencent", "Hy-MT3-1.8B-GGUF" | "Hy-MT3-7B-GGUF")
                 )
                 && parts[2] == "resolve"
                 && parts[3] == item.version

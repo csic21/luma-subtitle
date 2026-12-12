@@ -20,7 +20,7 @@ const TAR: &[u8] = include_bytes!("../../native-install-regression/fixtures/engi
 const SERVER: &[u8] = b"LUMA NATIVE REGRESSION: non-executable server fixture\n";
 const DLL: &[u8] = b"LUMA NATIVE REGRESSION: non-executable dependency fixture\n";
 const OLD: &[u8] = b"Prior fixture bytes must survive a failed installation.\n";
-const MODEL_NAME: &str = "Hy-MT2-1.8B-Q4_K_M.gguf";
+const MODEL_NAME: &str = "Hy-MT3-1.8B-Q8_0.gguf";
 const CASES: &[&str] = &[
     "metrics", "engine-cold", "engine-cached", "engine-stale", "engine-missing-dll",
     "engine-extraction-failure", "engine-activation-failure", "engine-rename-failure",
@@ -208,7 +208,7 @@ pub(crate) fn run() {
     }
     let engine_bytes = if case == "engine-extraction-failure" { b"This is not a valid archive.\n".to_vec() } else { archive.to_vec() };
     let catalog = vec![
-        artifact("hy-mt2-1.8b-q4", MODEL_NAME, port, "model", MODEL, manifest["model.bin"]["sha256"].as_str().unwrap(), Source::Model),
+        artifact("hy-mt3-1.8b-q8", MODEL_NAME, port, "model", MODEL, manifest["model.bin"]["sha256"].as_str().unwrap(), Source::Model),
         artifact(if cfg!(target_os = "macos") { "llama-metal" } else if cfg!(target_arch = "aarch64") { "llama-cpu-arm64" } else { "llama-cpu" },
             name, port, "engine", &engine_bytes, &format!("{:x}", Sha256::digest(&engine_bytes)), Source::Github),
     ];
@@ -255,7 +255,7 @@ pub(crate) fn run() {
 fn native_test_plan() -> Value {
     json!({"metricsOnly":harness().case == "metrics",
         "command":if is_engine() { "install_llama_cpp" } else { "download_translation_model" },
-        "args":if is_engine() { json!({}) } else { json!({"request":{"preset_id":"hy-mt2-1.8b-q4"}}) },
+        "args":if is_engine() { json!({}) } else { json!({"request":{"preset_id":"hy-mt3-1.8b-q8"}}) },
         "concurrent":harness().case.ends_with("concurrent"),
         "iterations":if harness().case.ends_with("cached") || harness().case == "engine-missing-dll" { 2 } else { 1 }})
 }
@@ -279,7 +279,7 @@ fn native_test_measure(app: AppHandle) -> Result<(), String> {
     observe_future("install_llama_cpp_command", &super::install_llama_cpp(app.clone()));
     observe_future("install_llama_cpp_impl", &super::llama::install_llama_cpp(app.clone()));
     super::llama::observe_inner_future(&app);
-    let request = || super::DownloadTranslationModelRequest { preset_id: "hy-mt2-1.8b-q4".into() };
+    let request = || super::DownloadTranslationModelRequest { preset_id: "hy-mt3-1.8b-q8".into() };
     observe_future("download_translation_model_command", &super::download_translation_model(app.clone(), request()));
     observe_future("llama_ResultFutureTag", &tauri::ipc::private::ResultFutureTag.future(super::install_llama_cpp(app.clone())));
     observe_future("model_ResultFutureTag", &tauri::ipc::private::ResultFutureTag.future(super::download_translation_model(app, request())));

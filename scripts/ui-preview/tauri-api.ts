@@ -22,7 +22,7 @@ const environment: EnvironmentState = {
   llama_path: "C:\\LumaFixture\\bin\\llama-cli.exe", llama_backend: "cpu", gpu_name: null, cuda_driver: null,
   resource_dir: "C:\\LumaFixture\\resources", config_dir: "C:\\LumaFixture\\config",
   sidecar_dir: "C:\\LumaFixture\\bin", model_dir: "C:\\LumaFixture\\models",
-  downloaded_model_files: ["ggml-large-v3-turbo.bin"], downloaded_translation_model_files: [],
+  downloaded_model_files: ["ggml-large-v3-turbo.bin"], downloaded_translation_model_files: ["Hy-MT3-1.8B-Q8_0.gguf"],
 };
 
 const prose = [

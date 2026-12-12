@@ -7,10 +7,12 @@ import { defaultSettings, translationLocalModelPresets, whisperModelPresets } fr
 import { enUS } from "@/locales/en-US";
 import type { AppUpdateState, SettingsState, TFunction } from "@/types";
 import * as api from "@/lib/tauri-api";
+import { CHOOSE_MODEL_FILE_VALUE } from "@/components/app/settings";
 
 const mocks = vi.hoisted(() => ({
   navigate: vi.fn(), save: vi.fn(), install: vi.fn(), refresh: vi.fn(), open: vi.fn(),
   checkUpdate: vi.fn(), installUpdate: vi.fn(), asrMount: vi.fn(), asrUnmount: vi.fn(),
+  chooseTranslationPreset: vi.fn(), pickTranslationModel: vi.fn(),
 }));
 vi.mock("react-router-dom", () => ({ useNavigate: () => mocks.navigate }));
 vi.mock("@/i18n", () => ({ useI18n: () => ({ t }) }));
@@ -29,8 +31,9 @@ vi.mock("@/hooks/use-settings-page-state", () => ({ useSettingsPageState: () => 
     downloadedWhisperModelFiles: new Set(), downloadedTranslationModelFiles: new Set(),
     selectedWhisperPreset: whisperModelPresets[0], selectedTranslationPreset: translationLocalModelPresets[0],
     whisperPresetId: whisperModelPresets[0].id, translationPresetId: translationLocalModelPresets[0].id,
-    setWhisperPresetId: vi.fn(), setTranslationPresetId: vi.fn(), pickWhisperModel: vi.fn(), downloadWhisperPreset: vi.fn(),
-    pickTranslationModel: vi.fn(), downloadTranslationPreset: vi.fn(), installLocalTranslation: vi.fn(), notice: "",
+    chooseWhisperPreset: vi.fn(), chooseTranslationPreset: mocks.chooseTranslationPreset,
+    pickWhisperModel: vi.fn(), downloadWhisperPreset: vi.fn(),
+    pickTranslationModel: mocks.pickTranslationModel, downloadTranslationPreset: vi.fn(), installLocalTranslation: vi.fn(), notice: "",
   };
 } }));
 vi.mock("@/components/app/asr-settings-fields", () => ({ AsrSettingsFields: ({ children }: { children: ReactNode }) => {
@@ -108,6 +111,22 @@ describe("settings presentation interactions", () => {
     const shard = advanced.findAllByType("input").find((node) => node.props.max === 1000)!;
     act(() => shard.props.onChange({ target: { value: "24" } }));
     expect(current.translation_shard_size).toBe(24);
+  });
+
+  it("offers downloaded local presets in the model dropdown and keeps the file picker as an explicit choice", async () => {
+    await mount();
+    const provider = renderer!.root.findAllByType("select").find((node) => node.props.value === "api")!;
+    act(() => provider.props.onChange({ target: { value: "local" } }));
+    const modelSelect = renderer!.root.findAllByType("select")
+      .find((node) => node.props.value === translationLocalModelPresets[0].id)!;
+    const optionValues = renderer!.root.findAllByType("option").map((node) => node.props.value);
+    expect(optionValues).toContain(translationLocalModelPresets[1].id);
+    expect(optionValues).toContain(CHOOSE_MODEL_FILE_VALUE);
+    act(() => modelSelect.props.onChange({ target: { value: translationLocalModelPresets[1].id } }));
+    expect(mocks.chooseTranslationPreset).toHaveBeenCalledWith(translationLocalModelPresets[1].id);
+    expect(mocks.pickTranslationModel).not.toHaveBeenCalled();
+    act(() => modelSelect.props.onChange({ target: { value: CHOOSE_MODEL_FILE_VALUE } }));
+    expect(mocks.pickTranslationModel).toHaveBeenCalledTimes(1);
   });
 
   it("retains explicit environment, update, help, and back actions", async () => {

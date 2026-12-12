@@ -19,7 +19,7 @@ The macOS build targets Apple Silicon. Automatic FFmpeg and whisper.cpp builds r
 - Subtitle proofreading: search, jump to cue IDs, compare source and translation, and edit individual source or translated cues without changing IDs or timing. Source edits require retranslation; translation edits require re-export. Existing exported files are preserved.
 - Versioned results: retranscription or translation configuration changes invalidate old translations, and the preview refreshes for each result revision. Running a task saves any pending task settings first.
 - Repeated filler cleanup: within each subtitle cue, recognized filler runs of six or more repetitions are shortened to three plus an ellipsis before translation, preserving dialogue and timestamps.
-- Subtitle translation: use an OpenAI-compatible Chat Completions API, a local Hy-MT2 GGUF model through llama.cpp, or a local CLI such as opencode.
+- Subtitle translation: use an OpenAI-compatible Chat Completions API, a local Hy-MT3 GGUF model through llama.cpp, or a local CLI such as opencode.
 - SRT export: generate source and translated subtitle files for editors, players, and subtitle tooling.
 - Task queue: batch transcribe, translate, and export; optionally enable automatic chaining from transcription to translation to export.
 - Environment panel: check FFmpeg, whisper.cpp, model folders, dependency folders, and download supported presets.
@@ -28,7 +28,7 @@ The macOS build targets Apple Silicon. Automatic FFmpeg and whisper.cpp builds r
 ## Privacy And Credentials
 
 - Video processing, audio extraction, and whisper.cpp transcription run locally.
-- API translation sends subtitle text to the OpenAI-compatible endpoint configured by the user. Local-model translation runs llama.cpp and Hy-MT2 GGUF files on the same machine.
+- API translation sends subtitle text to the OpenAI-compatible endpoint configured by the user. Local-model translation runs llama.cpp and Hy-MT3 GGUF files on the same machine.
 - API keys are stored in the local SQLite database under the app user data directory.
 - Do not commit local models, FFmpeg/whisper binaries, task artifacts, development logs, personal settings, or API keys.
 
@@ -106,10 +106,10 @@ Local translation models are downloaded the same way into the app `models` folde
 
 | Preset | File | Size | Download |
 | --- | --- | --- | --- |
-| Hy-MT2 1.8B Q4 | `Hy-MT2-1.8B-Q4_K_M.gguf` | 1.1 GB | https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/resolve/main/Hy-MT2-1.8B-Q4_K_M.gguf |
-| Hy-MT2 7B Q4 | `Hy-MT2-7B-Q4_K_M.gguf` | 4.3 GB | https://huggingface.co/tencent/Hy-MT2-7B-GGUF/resolve/main/Hy-MT2-7B-Q4_K_M.gguf |
+| Hy-MT3 1.8B Q8_0 | `Hy-MT3-1.8B-Q8_0.gguf` | 1.8 GB | https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/main/Hy-MT3-1.8B-Q8_0.gguf |
+| Hy-MT3 7B Q4 | `Hy-MT3-7B-Q4_K_M.gguf` | 4.8 GB | https://huggingface.co/tencent/Hy-MT3-7B-GGUF/resolve/main/Hy-MT3-7B-Q4_K_M.gguf |
 
-In Settings, choose Translation provider → Local model, then Install local translation. That installs `llama-server` into the dependency folder and downloads the 1.8B preset if no GGUF is selected.
+In Settings, choose Translation provider → Local model, then Install local translation. That installs `llama-server` into the dependency folder and downloads the 1.8B preset if no GGUF is selected. Presets already downloaded to this machine appear directly in the Local translation model dropdown (marked "Downloaded") — select one to use it without hunting through folders. Use the folder button next to the dropdown for any other GGUF file.
 
 ## Whisper Model Presets
 

@@ -44,6 +44,13 @@ export function fileName(path?: string | null) {
   return parts.length > 0 ? parts[parts.length - 1] : path;
 }
 
+export function joinPath(dir: string, name: string) {
+  const trimmedDir = dir.replace(/[\\/]+$/, "");
+  if (!trimmedDir) return name;
+  const separator = dir.includes("\\") ? "\\" : "/";
+  return `${trimmedDir}${separator}${name.replace(/^[\\/]+/, "")}`;
+}
+
 export function taskSourcePath(task: Pick<TaskRecord, "audio_path" | "file_name" | "srt_path" | "video_path">) {
   return task.video_path || task.audio_path || task.srt_path || task.file_name;
 }

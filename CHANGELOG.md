@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.8 — 2026-12-12
+
+### Local translation model
+- Replace the Hy-MT2 download presets with Hy-MT3: 1.8B Q8_0 (default) and 7B Q4_K_M, pinned to reviewed revisions, sizes and SHA-256 values. Hy-MT3 uses the same `hunyuan-dense` llama.cpp architecture and official delimiter prompt, so the existing local translation flow is unchanged. Hy-MT2 files already on disk keep working through manual model selection.
+- Merge each model path picker and preset dropdown into a single control for both Whisper and local translation models. Presets already downloaded locally are marked in the dropdown and selecting one applies it immediately; the saved model is reflected on load, custom files stay visible as their own entry, and the folder button remains for choosing any other model file.
+
 ## 1.2.7 — 2026-11-01
 
 ### Local translation reliability

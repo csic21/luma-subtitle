@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { canRunOperation, operationRequirementIssues } from "./app-utils";
+import { canRunOperation, joinPath, operationRequirementIssues } from "./app-utils";
 import type { TaskRecord } from "@/types";
 
 function task(overrides: Partial<TaskRecord> = {}): TaskRecord {
@@ -35,6 +35,16 @@ function task(overrides: Partial<TaskRecord> = {}): TaskRecord {
     ...overrides,
   };
 }
+
+describe("joinPath", () => {
+  it("joins with the directory separator style", () => {
+    expect(joinPath("/models", "a.gguf")).toBe("/models/a.gguf");
+    expect(joinPath("/models/", "a.gguf")).toBe("/models/a.gguf");
+    expect(joinPath("C:\\Users\\me\\models", "a.gguf")).toBe("C:\\Users\\me\\models\\a.gguf");
+    expect(joinPath("C:\\Users\\me\\models\\", "a.gguf")).toBe("C:\\Users\\me\\models\\a.gguf");
+    expect(joinPath("", "a.gguf")).toBe("a.gguf");
+  });
+});
 
 describe("operation readiness", () => {
   it("blocks transcription until the model and local tools are configured", () => {
@@ -160,7 +170,7 @@ describe("operation readiness", () => {
         base_url: "",
         model: "",
         translation_provider: "local",
-        translation_local_model_path: "/models/Hy-MT2-1.8B-Q4_K_M.gguf",
+        translation_local_model_path: "/models/Hy-MT3-7B-Q4_K_M.gguf",
       },
     });
 

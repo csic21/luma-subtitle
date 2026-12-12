@@ -3,8 +3,8 @@ import { normalizeAsrConfig, normalizeSettings } from "@/lib/asr-config";
 import { useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from "react";
 import { listen } from "@tauri-apps/api/event";
 
-import { defaultSettings, translationLocalModelPresets, whisperModelPresets } from "@/config";
-import { errorText, fileName, hasTauriRuntime } from "@/lib/app-utils";
+import { CUSTOM_MODEL_SELECT_VALUE, defaultSettings, translationLocalModelPresets, whisperModelPresets } from "@/config";
+import { errorText, fileName, hasTauriRuntime, joinPath } from "@/lib/app-utils";
 import {
   checkAppUpdate,
   currentAppVersion,
@@ -37,6 +37,22 @@ import type {
 
 function downloadStatusRunning(status: DownloadStatus | null | undefined) {
   return status?.model?.status === "running" || status?.dependency?.status === "running";
+}
+
+function presetIdForModelPath(
+  presets: readonly { id: string; fileName: string }[],
+  path?: string | null,
+) {
+  const name = fileName(path ?? "");
+  return presets.find((preset) => preset.fileName === name)?.id;
+}
+
+function selectionForModelPath(
+  presets: readonly { id: string; fileName: string }[],
+  path?: string | null,
+) {
+  if (!path?.trim()) return undefined;
+  return presetIdForModelPath(presets, path) ?? CUSTOM_MODEL_SELECT_VALUE;
 }
 
 export function useSettingsPageState(t: TFunction) {
@@ -122,8 +138,17 @@ export function useSettingsPageState(t: TFunction) {
 
   const refreshSettings = useCallback(async () => {
     try {
-      const loaded = await loadSettings();
-      setSettings(normalizeSettings(loaded));
+      const loaded = normalizeSettings(await loadSettings());
+      setSettings(loaded);
+      // Reflect the saved model in the preset dropdowns instead of always
+      // showing the first preset.
+      const whisperSelection = selectionForModelPath(whisperModelPresets, loaded.whisper_model_path);
+      if (whisperSelection) setWhisperPresetId(whisperSelection);
+      const translationSelection = selectionForModelPath(
+        translationLocalModelPresets,
+        loaded.translation_local_model_path,
+      );
+      if (translationSelection) setTranslationPresetId(translationSelection);
     } catch (error) {
       setNotice(errorText(error));
     }
@@ -345,7 +370,11 @@ export function useSettingsPageState(t: TFunction) {
   const pickWhisperModel = useCallback(async () => {
     try {
       const picked = await selectWhisperModel();
-      if (picked) setSettings((current) => ({ ...current, whisper_model_path: picked }));
+      if (picked) {
+        setSettings((current) => ({ ...current, whisper_model_path: picked }));
+        const selection = selectionForModelPath(whisperModelPresets, picked);
+        if (selection) setWhisperPresetId(selection);
+      }
     } catch (error) {
       setNotice(t("error.pickWhisperModel", { error: errorText(error) }));
     }
@@ -354,11 +383,45 @@ export function useSettingsPageState(t: TFunction) {
   const pickTranslationModel = useCallback(async () => {
     try {
       const picked = await selectTranslationModel();
-      if (picked) setSettings((current) => ({ ...current, translation_local_model_path: picked }));
+      if (picked) {
+        setSettings((current) => ({ ...current, translation_local_model_path: picked }));
+        const selection = selectionForModelPath(translationLocalModelPresets, picked);
+        if (selection) setTranslationPresetId(selection);
+      }
     } catch (error) {
       setNotice(t("error.pickTranslationModel", { error: errorText(error) }));
     }
   }, [t]);
+
+  // Choosing a preset that is already on disk selects it immediately, so the
+  // user never has to hunt for it in the file picker. Choosing one that is
+  // not downloaded yet only changes the download target; the download flow
+  // selects it automatically once finished.
+  const chooseWhisperPreset = useCallback(
+    (presetId: string) => {
+      setWhisperPresetId(presetId);
+      const preset = whisperModelPresets.find((candidate) => candidate.id === presetId);
+      const modelDir = env?.model_dir;
+      if (preset && modelDir && downloadedWhisperModelFiles.has(preset.fileName)) {
+        const path = joinPath(modelDir, preset.fileName);
+        setSettings((current) => ({ ...current, whisper_model_path: path }));
+      }
+    },
+    [downloadedWhisperModelFiles, env?.model_dir],
+  );
+
+  const chooseTranslationPreset = useCallback(
+    (presetId: string) => {
+      setTranslationPresetId(presetId);
+      const preset = translationLocalModelPresets.find((candidate) => candidate.id === presetId);
+      const modelDir = env?.model_dir;
+      if (preset && modelDir && downloadedTranslationModelFiles.has(preset.fileName)) {
+        const path = joinPath(modelDir, preset.fileName);
+        setSettings((current) => ({ ...current, translation_local_model_path: path }));
+      }
+    },
+    [downloadedTranslationModelFiles, env?.model_dir],
+  );
 
   const downloadWhisperPreset = useCallback(async () => {
     if (modelCommandRef.current.pending || modelDownloading) return;
@@ -628,6 +691,8 @@ export function useSettingsPageState(t: TFunction) {
     appUpdate,
     appUpdating,
     checkForUpdates,
+    chooseTranslationPreset,
+    chooseWhisperPreset,
     dependencyInstall,
     dependencyInstalling,
     downloadedTranslationModelFiles,

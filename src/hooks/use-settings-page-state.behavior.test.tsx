@@ -2,7 +2,7 @@ import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { listen } from "@tauri-apps/api/event";
 
-import { defaultSettings, translationLocalModelPresets } from "@/config";
+import { CUSTOM_MODEL_SELECT_VALUE, defaultSettings, translationLocalModelPresets, whisperModelPresets } from "@/config";
 import * as api from "@/lib/tauri-api";
 import type { DependencyInstallEvent, DownloadStatus, ModelDownloadEvent, SettingsState } from "@/types";
 import { useSettingsPageState } from "./use-settings-page-state";
@@ -170,6 +170,69 @@ describe("settings download status ordering", () => {
     renderer = undefined;
     await act(async () => { poll.resolve({ dependency: dependencyRunning }); });
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("downloaded preset selection", () => {
+  function mockEnvironmentWithDownloads() {
+    vi.mocked(api.checkEnvironment).mockResolvedValue({
+      ffmpeg_path: "/ffmpeg", whisper_path: null, llama_path: "/llama", gpu_name: null,
+      cuda_driver: null, resource_dir: "", config_dir: "", sidecar_dir: "", model_dir: "/models",
+      downloaded_model_files: ["ggml-small.bin"],
+      downloaded_translation_model_files: [translationLocalModelPresets[1].fileName],
+    });
+  }
+
+  it("reflects the saved model in the preset dropdown on load", async () => {
+    await mount({
+      ...defaultSettings,
+      translation_provider: "local",
+      translation_local_model_path: `/models/${translationLocalModelPresets[1].fileName}`,
+    });
+    expect(state.translationPresetId).toBe(translationLocalModelPresets[1].id);
+  });
+
+  it("marks a saved custom file instead of pretending a preset is selected", async () => {
+    await mount({
+      ...defaultSettings,
+      translation_local_model_path: "/elsewhere/my-model.gguf",
+    });
+    expect(state.translationPresetId).toBe(CUSTOM_MODEL_SELECT_VALUE);
+  });
+
+  it("applies a downloaded translation preset immediately without the file picker", async () => {
+    mockEnvironmentWithDownloads();
+    await mount();
+    await act(async () => { state.chooseTranslationPreset(translationLocalModelPresets[1].id); });
+    expect(state.settings.translation_local_model_path).toBe(
+      `/models/${translationLocalModelPresets[1].fileName}`,
+    );
+    expect(api.selectTranslationModel).not.toHaveBeenCalled();
+  });
+
+  it("leaves the current path untouched when choosing a preset that is not downloaded", async () => {
+    mockEnvironmentWithDownloads();
+    await mount({ ...defaultSettings, translation_local_model_path: "/existing.gguf" });
+    await act(async () => { state.chooseTranslationPreset(translationLocalModelPresets[0].id); });
+    expect(state.translationPresetId).toBe(translationLocalModelPresets[0].id);
+    expect(state.settings.translation_local_model_path).toBe("/existing.gguf");
+  });
+
+  it("applies a downloaded whisper preset immediately", async () => {
+    mockEnvironmentWithDownloads();
+    await mount();
+    const small = whisperModelPresets.find((preset) => preset.fileName === "ggml-small.bin")!;
+    await act(async () => { state.chooseWhisperPreset(small.id); });
+    expect(state.settings.whisper_model_path).toBe("/models/ggml-small.bin");
+    expect(api.selectWhisperModel).not.toHaveBeenCalled();
+  });
+
+  it("marks a picked file outside the presets as custom", async () => {
+    vi.mocked(api.selectTranslationModel).mockResolvedValue("/elsewhere/my-model.gguf");
+    await mount();
+    await act(async () => { await state.pickTranslationModel(); });
+    expect(state.settings.translation_local_model_path).toBe("/elsewhere/my-model.gguf");
+    expect(state.translationPresetId).toBe(CUSTOM_MODEL_SELECT_VALUE);
   });
 });
 

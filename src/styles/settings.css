@@ -335,6 +335,14 @@
   gap: 8px;
 }
 
+.input-action.model-select-action {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+}
+
+.model-path-hint {
+  overflow-wrap: anywhere;
+}
+
 .preset-control {
   display: flex;
   min-width: 0;

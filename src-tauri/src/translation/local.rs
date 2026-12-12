@@ -427,7 +427,7 @@ pub(crate) fn normalize_local_shard_size(size: usize) -> usize {
     }
 }
 
-pub(crate) fn hy_mt2_target_language(target: &str) -> String {
+pub(crate) fn local_target_language(target: &str) -> String {
     match target.trim() {
         "简体中文" => "简体中文".to_string(),
         "繁体中文" => "繁体中文".to_string(),
@@ -446,7 +446,7 @@ pub(crate) fn local_translation_prompt(
     target_language: &str,
     segments: &[SubtitleSegment],
 ) -> String {
-    let target = hy_mt2_target_language(target_language);
+    let target = local_target_language(target_language);
     let texts = segments
         .iter()
         .map(|segment| collapse_repeated_vocalization(&segment.text))
@@ -469,7 +469,7 @@ fn validate_local_model_path(path: &str) -> JobResult<PathBuf> {
     let path = PathBuf::from(path.trim());
     if path.as_os_str().is_empty() {
         return Err(JobError::failed(
-            "本地翻译缺少模型文件，请在设置中下载或选择 Hy-MT2 GGUF",
+            "本地翻译缺少模型文件，请在设置中下载或选择 Hy-MT3 GGUF",
         ));
     }
     if !is_existing_file(&path) {
@@ -781,7 +781,7 @@ struct ChatMessage {
 
 #[cfg(test)]
 mod tests {
-    use super::{hy_mt2_target_language, local_translation_prompt, normalize_local_shard_size};
+    use super::{local_target_language, local_translation_prompt, normalize_local_shard_size};
     use crate::subtitles::SubtitleSegment;
     use crate::translation::{
         DEFAULT_LOCAL_TRANSLATION_SHARD_SIZE, MAX_LOCAL_TRANSLATION_SHARD_SIZE,
@@ -797,15 +797,15 @@ mod tests {
     }
 
     #[test]
-    fn maps_app_language_labels_to_hy_mt2_names() {
-        assert_eq!(hy_mt2_target_language("简体中文"), "简体中文");
-        assert_eq!(hy_mt2_target_language("English"), "英语");
-        assert_eq!(hy_mt2_target_language("日本語"), "日语");
-        assert_eq!(hy_mt2_target_language("한국어"), "韩语");
-        assert_eq!(hy_mt2_target_language("Deutsch"), "德语");
-        assert_eq!(hy_mt2_target_language("Français"), "法语");
-        assert_eq!(hy_mt2_target_language("Español"), "西班牙语");
-        assert_eq!(hy_mt2_target_language("繁体中文"), "繁体中文");
+    fn maps_app_language_labels_to_local_model_names() {
+        assert_eq!(local_target_language("简体中文"), "简体中文");
+        assert_eq!(local_target_language("English"), "英语");
+        assert_eq!(local_target_language("日本語"), "日语");
+        assert_eq!(local_target_language("한국어"), "韩语");
+        assert_eq!(local_target_language("Deutsch"), "德语");
+        assert_eq!(local_target_language("Français"), "法语");
+        assert_eq!(local_target_language("Español"), "西班牙语");
+        assert_eq!(local_target_language("繁体中文"), "繁体中文");
     }
 
     #[test]

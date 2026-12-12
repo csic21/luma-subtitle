@@ -23,6 +23,8 @@ export function SettingsPage() {
     appUpdate,
     appUpdating,
     checkForUpdates,
+    chooseTranslationPreset,
+    chooseWhisperPreset,
     dependencyInstall,
     dependencyInstalling,
     downloadedTranslationModelFiles,
@@ -49,8 +51,6 @@ export function SettingsPage() {
     selectedWhisperPreset,
     setApiKey,
     setSettings,
-    setTranslationPresetId,
-    setWhisperPresetId,
     settings,
     translationPresetId,
     whisperPresetId,
@@ -101,6 +101,8 @@ export function SettingsPage() {
               t={t}
               translationPresetId={translationPresetId}
               whisperPresetId={whisperPresetId}
+              onChooseTranslationPreset={chooseTranslationPreset}
+              onChooseWhisperPreset={chooseWhisperPreset}
               onDownloadTranslationPreset={downloadTranslationPreset}
               onDownloadWhisperPreset={downloadWhisperPreset}
               onInstallLocalTranslation={installLocalTranslation}
@@ -109,8 +111,6 @@ export function SettingsPage() {
               onSaveSettings={() => saveSettings()}
               setApiKey={setApiKey}
               setSettings={setSettings}
-              setTranslationPresetId={setTranslationPresetId}
-              setWhisperPresetId={setWhisperPresetId}
             />
           </TabsContent>
           <TabsContent value="environment" forceMount hidden={section !== "environment"} className="settings-panel">

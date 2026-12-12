@@ -27,6 +27,7 @@ import { FieldGroup } from "@/components/ui/field";
 import { Progress } from "@/components/ui/progress";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import {
+  CUSTOM_MODEL_SELECT_VALUE,
   defaultSettings,
   languageOptions,
   translationLocalModelPresets,
@@ -50,6 +51,112 @@ import type { AppUpdateState, DependencyInstallEvent, EnvironmentState, ModelDow
 
 type Translate = ReturnType<typeof useI18n>["t"];
 
+export const CHOOSE_MODEL_FILE_VALUE = "__choose_model_file__";
+
+type ModelPresetOption = { id: string; fileName: string; labelKey: string };
+
+function presetOptions({
+  currentPath,
+  customSelected,
+  downloadedFiles,
+  presets,
+  t,
+}: {
+  currentPath: string;
+  customSelected: boolean;
+  downloadedFiles: Set<string>;
+  presets: readonly ModelPresetOption[];
+  t: Translate;
+}) {
+  const currentFileName = fileName(currentPath);
+  return (
+    <>
+      {presets.map((preset) => {
+        const downloaded = downloadedFiles.has(preset.fileName);
+        const current = currentFileName !== "" && preset.fileName === currentFileName;
+        return (
+          <SelectItem key={preset.id} value={preset.id}>
+            <span className="preset-option">
+              <span>{t(preset.labelKey)}</span>
+              {downloaded && (
+                <Badge variant="secondary" className="downloaded-badge">
+                  <CheckCircle2 />
+                  {t("model.downloaded")}
+                </Badge>
+              )}
+              {current && (
+                <Badge variant="secondary" className="downloaded-badge">
+                  {t("model.current")}
+                </Badge>
+              )}
+            </span>
+          </SelectItem>
+        );
+      })}
+      {customSelected && currentPath.trim() && (
+        <SelectItem value={CUSTOM_MODEL_SELECT_VALUE}>
+          <span className="preset-option">
+            <span>{fileName(currentPath)}</span>
+            <Badge variant="secondary" className="downloaded-badge">
+              {t("model.customFile")}
+            </Badge>
+            <Badge variant="secondary" className="downloaded-badge">
+              {t("model.current")}
+            </Badge>
+          </span>
+        </SelectItem>
+      )}
+      <SelectItem value={CHOOSE_MODEL_FILE_VALUE}>
+        <span className="preset-option">
+          <FolderOpen size={14} aria-hidden="true" />
+          <span>{t("settings.chooseModelFile")}</span>
+        </span>
+      </SelectItem>
+    </>
+  );
+}
+
+function ModelSelectionStatus({
+  currentDownloaded,
+  currentPath,
+  currentPresetId,
+  customSelected,
+  selectedDownloaded,
+  selectedPresetId,
+  t,
+}: {
+  currentDownloaded: boolean;
+  currentPath: string;
+  currentPresetId?: string;
+  customSelected: boolean;
+  selectedDownloaded: boolean;
+  selectedPresetId: string;
+  t: Translate;
+}) {
+  if (customSelected && currentPath.trim()) {
+    return (
+      <p className="field-hint model-path-hint" title={currentPath}>
+        {t("model.customFile")} · {currentPath}
+      </p>
+    );
+  }
+  const selectedIsCurrent =
+    !customSelected && selectedPresetId !== "" && selectedPresetId === currentPresetId;
+  if (selectedIsCurrent) {
+    return (
+      <div className="preset-status">
+        <CheckCircle2 />
+        <span>{currentDownloaded ? t("model.usingDownloaded") : t("model.current")}</span>
+      </div>
+    );
+  }
+  return (
+    <p className="field-hint">
+      {selectedDownloaded ? t("model.downloadedReady") : t("model.notDownloadedHint")}
+    </p>
+  );
+}
+
 export function ModelApiSettingsCard({
   showSaveAction = true,
   apiKey,
@@ -67,6 +174,8 @@ export function ModelApiSettingsCard({
   t,
   translationPresetId,
   whisperPresetId,
+  onChooseTranslationPreset,
+  onChooseWhisperPreset,
   onDownloadTranslationPreset,
   onDownloadWhisperPreset,
   onInstallLocalTranslation,
@@ -75,8 +184,6 @@ export function ModelApiSettingsCard({
   onSaveSettings,
   setApiKey,
   setSettings,
-  setTranslationPresetId,
-  setWhisperPresetId,
 }: {
   showSaveAction?: boolean;
   apiKey: string;
@@ -94,6 +201,8 @@ export function ModelApiSettingsCard({
   t: Translate;
   translationPresetId: string;
   whisperPresetId: string;
+  onChooseTranslationPreset: (presetId: string) => void;
+  onChooseWhisperPreset: (presetId: string) => void;
   onDownloadTranslationPreset: () => void | Promise<void>;
   onDownloadWhisperPreset: () => void | Promise<void>;
   onInstallLocalTranslation: () => void | Promise<void>;
@@ -102,11 +211,33 @@ export function ModelApiSettingsCard({
   onSaveSettings: () => void | Promise<void>;
   setApiKey: Dispatch<SetStateAction<string>>;
   setSettings: Dispatch<SetStateAction<SettingsState>>;
-  setTranslationPresetId: Dispatch<SetStateAction<string>>;
-  setWhisperPresetId: Dispatch<SetStateAction<string>>;
 }) {
   const selectedPresetDownloaded = downloadedWhisperModelFiles.has(selectedWhisperPreset.fileName);
   const selectedTranslationDownloaded = downloadedTranslationModelFiles.has(selectedTranslationPreset.fileName);
+  const currentWhisperPreset = whisperModelPresets.find(
+    (preset) => preset.fileName === fileName(settings.whisper_model_path),
+  );
+  const currentTranslationPreset = translationLocalModelPresets.find(
+    (preset) => preset.fileName === fileName(settings.translation_local_model_path),
+  );
+  const whisperCustomSelected = whisperPresetId === CUSTOM_MODEL_SELECT_VALUE;
+  const translationCustomSelected = translationPresetId === CUSTOM_MODEL_SELECT_VALUE;
+  const handleWhisperSelect = (value: string) => {
+    if (value === CHOOSE_MODEL_FILE_VALUE) {
+      void onPickWhisperModel();
+      return;
+    }
+    if (value === CUSTOM_MODEL_SELECT_VALUE) return;
+    onChooseWhisperPreset(value);
+  };
+  const handleTranslationSelect = (value: string) => {
+    if (value === CHOOSE_MODEL_FILE_VALUE) {
+      void onPickTranslationModel();
+      return;
+    }
+    if (value === CUSTOM_MODEL_SELECT_VALUE) return;
+    onChooseTranslationPreset(value);
+  };
   const missingWhisperModel = normalizeAsrConfig(settings.asr).engine === "whisper-cpp" && !settings.whisper_model_path.trim();
   const translationProvider = settings.translation_provider ?? defaultSettings.translation_provider;
   const isCliProvider = isCliTranslationProvider(translationProvider);
@@ -224,64 +355,58 @@ export function ModelApiSettingsCard({
                 invalid={missingWhisperModel}
                 description={missingWhisperModel ? t("settings.requiredForTranscribe") : undefined}
               >
-                <div className="input-action">
-                  <Input
-                    aria-label={t("common.whisperModel")}
-                    value={settings.whisper_model_path ? fileName(settings.whisper_model_path) : ""}
-                    readOnly
-                    placeholder={selectedWhisperPreset.fileName}
-                    onClick={onPickWhisperModel}
-                    title={settings.whisper_model_path || t("settings.selectWhisper")}
-                    aria-invalid={missingWhisperModel}
-                  />
-                  <IconAction label={t("settings.selectWhisper")} onClick={onPickWhisperModel}>
-                    <FolderOpen />
-                  </IconAction>
-                </div>
-              </FieldBlock>
-
-              <FieldBlock label={t("model.preset")}>
                 <div className="preset-control">
-                  <div className="input-action">
-                    <Select value={whisperPresetId} onValueChange={setWhisperPresetId}>
-                      <SelectTrigger aria-label={t("model.preset")} className="w-full">
+                  <div className="input-action model-select-action">
+                    <Select value={whisperPresetId} onValueChange={handleWhisperSelect}>
+                      <SelectTrigger
+                        aria-label={t("common.whisperModel")}
+                        className="w-full"
+                        aria-invalid={missingWhisperModel}
+                      >
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
                         <SelectGroup>
-                          {whisperModelPresets.map((preset) => {
-                            const downloaded = downloadedWhisperModelFiles.has(preset.fileName);
-                            return (
-                              <SelectItem key={preset.id} value={preset.id}>
-                                <span className="preset-option">
-                                  <span>{t(preset.labelKey)}</span>
-                                  {downloaded && (
-                                    <Badge variant="secondary" className="downloaded-badge">
-                                      <CheckCircle2 />
-                                      {t("model.downloaded")}
-                                    </Badge>
-                                  )}
-                                </span>
-                              </SelectItem>
-                            );
+                          {presetOptions({
+                            currentPath: settings.whisper_model_path,
+                            customSelected: whisperCustomSelected,
+                            downloadedFiles: downloadedWhisperModelFiles,
+                            presets: whisperModelPresets,
+                            t,
                           })}
                         </SelectGroup>
                       </SelectContent>
                     </Select>
+                    {!whisperCustomSelected && (
+                      <IconAction
+                        label={t("download.pickPreset", { fileName: selectedWhisperPreset.fileName })}
+                        onClick={onDownloadWhisperPreset}
+                        disabled={modelDownloading}
+                      >
+                        {modelDownloading ? <Loader2 className="spin" /> : <Download />}
+                      </IconAction>
+                    )}
                     <IconAction
-                      label={t("download.pickPreset", { fileName: selectedWhisperPreset.fileName })}
-                      onClick={onDownloadWhisperPreset}
+                      label={t("settings.chooseModelFile")}
+                      onClick={onPickWhisperModel}
                       disabled={modelDownloading}
                     >
-                      {modelDownloading ? <Loader2 className="spin" /> : <Download />}
+                      <FolderOpen />
                     </IconAction>
                   </div>
-                  {selectedPresetDownloaded && (
-                    <div className="preset-status">
-                      <CheckCircle2 />
-                      <span>{t("model.downloaded")}</span>
-                    </div>
-                  )}
+                  <ModelSelectionStatus
+                    currentDownloaded={
+                      currentWhisperPreset
+                        ? downloadedWhisperModelFiles.has(currentWhisperPreset.fileName)
+                        : false
+                    }
+                    currentPath={settings.whisper_model_path}
+                    currentPresetId={currentWhisperPreset?.id}
+                    customSelected={whisperCustomSelected}
+                    selectedDownloaded={selectedPresetDownloaded}
+                    selectedPresetId={whisperPresetId}
+                    t={t}
+                  />
                 </div>
               </FieldBlock>
 
@@ -329,64 +454,58 @@ export function ModelApiSettingsCard({
                   invalid={missingLocalModel}
                   description={missingLocalModel ? t("settings.requiredForTranslate") : undefined}
                 >
-                  <div className="input-action">
-                    <Input
-                      aria-label={t("settings.localTranslationModel")}
-                      value={settings.translation_local_model_path ? fileName(settings.translation_local_model_path) : ""}
-                      readOnly
-                      placeholder={selectedTranslationPreset.fileName}
-                      onClick={onPickTranslationModel}
-                      title={settings.translation_local_model_path || t("settings.selectTranslationModel")}
-                      aria-invalid={missingLocalModel}
-                    />
-                    <IconAction label={t("settings.selectTranslationModel")} onClick={onPickTranslationModel}>
-                      <FolderOpen />
-                    </IconAction>
-                  </div>
-                </FieldBlock>
-
-                <FieldBlock label={t("model.translationPreset")}>
                   <div className="preset-control">
-                    <div className="input-action">
-                      <Select value={translationPresetId} onValueChange={setTranslationPresetId}>
-                        <SelectTrigger aria-label={t("model.translationPreset")} className="w-full">
+                    <div className="input-action model-select-action">
+                      <Select value={translationPresetId} onValueChange={handleTranslationSelect}>
+                        <SelectTrigger
+                          aria-label={t("settings.localTranslationModel")}
+                          className="w-full"
+                          aria-invalid={missingLocalModel}
+                        >
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
                           <SelectGroup>
-                            {translationLocalModelPresets.map((preset) => {
-                              const downloaded = downloadedTranslationModelFiles.has(preset.fileName);
-                              return (
-                                <SelectItem key={preset.id} value={preset.id}>
-                                  <span className="preset-option">
-                                    <span>{t(preset.labelKey)}</span>
-                                    {downloaded && (
-                                      <Badge variant="secondary" className="downloaded-badge">
-                                        <CheckCircle2 />
-                                        {t("model.downloaded")}
-                                      </Badge>
-                                    )}
-                                  </span>
-                                </SelectItem>
-                              );
+                            {presetOptions({
+                              currentPath: settings.translation_local_model_path,
+                              customSelected: translationCustomSelected,
+                              downloadedFiles: downloadedTranslationModelFiles,
+                              presets: translationLocalModelPresets,
+                              t,
                             })}
                           </SelectGroup>
                         </SelectContent>
                       </Select>
+                      {!translationCustomSelected && (
+                        <IconAction
+                          label={t("download.pickPreset", { fileName: selectedTranslationPreset.fileName })}
+                          onClick={onDownloadTranslationPreset}
+                          disabled={modelDownloading}
+                        >
+                          {modelDownloading ? <Loader2 className="spin" /> : <Download />}
+                        </IconAction>
+                      )}
                       <IconAction
-                        label={t("download.pickPreset", { fileName: selectedTranslationPreset.fileName })}
-                        onClick={onDownloadTranslationPreset}
+                        label={t("settings.chooseModelFile")}
+                        onClick={onPickTranslationModel}
                         disabled={modelDownloading}
                       >
-                        {modelDownloading ? <Loader2 className="spin" /> : <Download />}
+                        <FolderOpen />
                       </IconAction>
                     </div>
-                    {selectedTranslationDownloaded && (
-                      <div className="preset-status">
-                        <CheckCircle2 />
-                        <span>{t("model.downloaded")}</span>
-                      </div>
-                    )}
+                    <ModelSelectionStatus
+                      currentDownloaded={
+                        currentTranslationPreset
+                          ? downloadedTranslationModelFiles.has(currentTranslationPreset.fileName)
+                          : false
+                      }
+                      currentPath={settings.translation_local_model_path}
+                      currentPresetId={currentTranslationPreset?.id}
+                      customSelected={translationCustomSelected}
+                      selectedDownloaded={selectedTranslationDownloaded}
+                      selectedPresetId={translationPresetId}
+                      t={t}
+                    />
                   </div>
                 </FieldBlock>
 

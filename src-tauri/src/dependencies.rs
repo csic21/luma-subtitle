@@ -58,12 +58,12 @@ const WHISPER_CPP_CPU_ASSET_CANDIDATES: &[&str] =
     &["whisper-blas-bin-x64.zip", "whisper-bin-x64.zip"];
 const TRANSLATION_MODEL_PRESETS: &[TranslationModelPreset] = &[
     TranslationModelPreset {
-        id: "hy-mt2-1.8b-q4",
-        file_name: "Hy-MT2-1.8B-Q4_K_M.gguf",
+        id: "hy-mt3-1.8b-q8",
+        file_name: "Hy-MT3-1.8B-Q8_0.gguf",
     },
     TranslationModelPreset {
-        id: "hy-mt2-7b-q4",
-        file_name: "Hy-MT2-7B-Q4_K_M.gguf",
+        id: "hy-mt3-7b-q4",
+        file_name: "Hy-MT3-7B-Q4_K_M.gguf",
     },
 ];
 const WHISPER_MODEL_PRESETS: &[WhisperModelPreset] = &[

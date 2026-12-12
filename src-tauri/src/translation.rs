@@ -68,7 +68,7 @@ pub(crate) const MAX_LOCAL_TRANSLATION_SHARD_SIZE: usize = 16;
 pub(crate) fn normalize_translation_provider(provider: &str) -> String {
     match provider.trim().to_lowercase().as_str() {
         "cli" | "opencode" | "opencode-cli" | "command" | "custom" => "cli".to_string(),
-        "local" | "llama" | "llamacpp" | "llama.cpp" | "gguf" | "hy-mt2" => "local".to_string(),
+        "local" | "llama" | "llamacpp" | "llama.cpp" | "gguf" | "hy-mt2" | "hy-mt3" => "local".to_string(),
         _ => "api".to_string(),
     }
 }
@@ -139,11 +139,11 @@ pub(crate) async fn translate_with_single_request(
                 "translate-shards",
                 if kept > 0 {
                     format!(
-                        "续翻：已保留 {kept} 条，本地 Hy-MT2 继续翻译剩余 {} 条（每片 {local_shard_size}）",
+                        "续翻：已保留 {kept} 条，本地 Hy-MT3 继续翻译剩余 {} 条（每片 {local_shard_size}）",
                         remaining.len()
                     )
                 } else {
-                    format!("正在用本地 Hy-MT2 模型按每片 {local_shard_size} 条字幕翻译")
+                    format!("正在用本地 Hy-MT3 模型按每片 {local_shard_size} 条字幕翻译")
                 },
                 cue_progress(kept, segments.len()),
             ),

@@ -52,16 +52,18 @@ export const whisperLanguageOptions: WhisperLanguageOption[] = [
   { value: "ru", labelKey: "language.ru" },
 ];
 
+export const CUSTOM_MODEL_SELECT_VALUE = "__custom_model__";
+
 export const translationLocalModelPresets: ModelPresetView[] = [
   {
-    id: "hy-mt2-1.8b-q4",
-    labelKey: "model.hyMt218b",
-    fileName: "Hy-MT2-1.8B-Q4_K_M.gguf",
+    id: "hy-mt3-1.8b-q8",
+    labelKey: "model.hyMt318b",
+    fileName: "Hy-MT3-1.8B-Q8_0.gguf",
   },
   {
-    id: "hy-mt2-7b-q4",
-    labelKey: "model.hyMt27b",
-    fileName: "Hy-MT2-7B-Q4_K_M.gguf",
+    id: "hy-mt3-7b-q4",
+    labelKey: "model.hyMt37b",
+    fileName: "Hy-MT3-7B-Q4_K_M.gguf",
   },
 ];
 

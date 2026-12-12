@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-Luma Subtitle 是一款桌面端视频字幕生成与翻译工具。导入视频后，应用会通过 FFmpeg 抽取音频，调用本地 whisper.cpp 生成原文字幕，再通过 OpenAI 兼容接口、本机 Hy-MT2 模型或 CLI 完成翻译并输出标准 SRT 文件。
+Luma Subtitle 是一款桌面端视频字幕生成与翻译工具。导入视频后，应用会通过 FFmpeg 抽取音频，调用本地 whisper.cpp 生成原文字幕，再通过 OpenAI 兼容接口、本机 Hy-MT3 模型或 CLI 完成翻译并输出标准 SRT 文件。
 
 项目面向个人创作者、课程剪辑、访谈整理和跨语言内容制作场景，将视频转写、字幕翻译、模型准备、依赖检查、任务队列和任务输出集中在同一个本地工作台中完成。
 
@@ -19,7 +19,7 @@ macOS 版本面向 Apple Silicon 设备。自动编译 FFmpeg 和 whisper.cpp �
 - 字幕校对：支持全文搜索、按编号跳转、原译文对照，以及逐条修改原文或译文，保留序号和时间轴。改原文后需重新翻译；改译文后需重新导出，已有导出文件会保留。
 - 结果版本：重新转写或更换翻译配置时自动失效旧译文；预览随结果版本刷新。任务配置未保存时，运行会先保存当前配置。
 - 重复语气词清理：每条字幕内识别到的语气词连续重复 6 次及以上时，在翻译前缩成 3 次加省略号，保留正常台词和时间轴。
-- 字幕翻译：支持 OpenAI 兼容 API、本机 Hy-MT2 GGUF（llama.cpp）或本地 CLI（如 opencode）。
+- 字幕翻译：支持 OpenAI 兼容 API、本机 Hy-MT3 GGUF（llama.cpp）或本地 CLI（如 opencode）。
 - SRT 输出：每次任务生成原文字幕和目标语言字幕，便于直接导入剪辑软件或播放器。
 - 任务队列：支持批量转写、翻译和导出，也可以开启从转写到翻译再到导出的自动链路。
 - 环境面板：检查 FFmpeg、whisper.cpp、模型目录和依赖目录，支持下载运行依赖与模型预设。
@@ -28,7 +28,7 @@ macOS 版本面向 Apple Silicon 设备。自动编译 FFmpeg 和 whisper.cpp �
 ## 隐私与凭据
 
 - 视频、音频抽取和 whisper.cpp 转写在本机执行。
-- API 翻译会把字幕文本发到用户配置的 OpenAI 兼容接口。本地模型翻译在本机运行 llama.cpp 和 Hy-MT2 GGUF。
+- API 翻译会把字幕文本发到用户配置的 OpenAI 兼容接口。本地模型翻译在本机运行 llama.cpp 和 Hy-MT3 GGUF。
 - API Key 保存在应用用户数据目录的本地 SQLite 数据库中。
 - 仓库不应提交本地模型、FFmpeg/whisper 二进制、任务中间文件、开发日志、个人配置或 API Key。
 
@@ -106,10 +106,10 @@ Whisper 模型可以放在任意位置，在应用内选择模型文件即可。
 
 | 预设 | 文件 | 大小 | 下载 |
 | --- | --- | --- | --- |
-| Hy-MT2 1.8B Q4 | `Hy-MT2-1.8B-Q4_K_M.gguf` | 1.1 GB | https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/resolve/main/Hy-MT2-1.8B-Q4_K_M.gguf |
-| Hy-MT2 7B Q4 | `Hy-MT2-7B-Q4_K_M.gguf` | 4.3 GB | https://huggingface.co/tencent/Hy-MT2-7B-GGUF/resolve/main/Hy-MT2-7B-Q4_K_M.gguf |
+| Hy-MT3 1.8B Q8_0 | `Hy-MT3-1.8B-Q8_0.gguf` | 1.8 GB | https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/main/Hy-MT3-1.8B-Q8_0.gguf |
+| Hy-MT3 7B Q4 | `Hy-MT3-7B-Q4_K_M.gguf` | 4.8 GB | https://huggingface.co/tencent/Hy-MT3-7B-GGUF/resolve/main/Hy-MT3-7B-Q4_K_M.gguf |
 
-在设置里把翻译方式选成「本地模型」，再点「安装本地翻译」。应用会把 `llama-server` 装进依赖目录；如果还没选 GGUF，会接着下载 1.8B 预设。
+在设置里把翻译方式选成「本地模型」，再点「安装本地翻译」。应用会把 `llama-server` 装进依赖目录；如果还没选 GGUF，会接着下载 1.8B 预设。已经下载到本地的预设会直接出现在「本地翻译模型」下拉里（带「已下载」标记），选中即可使用，不用再去文件夹里找；想用其他 GGUF 文件时点下拉旁的文件夹按钮选择。
 
 ## Whisper 模型预设
 
