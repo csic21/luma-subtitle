@@ -113,6 +113,71 @@ jobs:
           path: native-install-regression-results/
           if-no-files-found: warn
 
+  # Platform test suites run in parallel with packaging and the IPC gate.
+  # Publish requires this job, so nothing ships without them; only the
+  # wall-clock ordering changes.
+  test:
+    name: Test (${{ matrix.label }})
+    needs: prepare
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Apple Silicon
+            platform: macos-latest
+            rust-target: aarch64-apple-darwin
+          - label: Windows x64
+            platform: windows-latest
+            rust-target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Checkout exact validated source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          persist-credentials: false
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.9.0
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - name: Setup Python for optional adapter/lifecycle tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust-target }}
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          shared-key: ${{ matrix.rust-target }}
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Optional ASR adapter tests (no ML packages or models)
+        run: python -m unittest discover -s scripts -p test_asr_worker.py
+      - name: Managed ASR packaging and publication guard tests
+        shell: bash
+        run: |
+          python -B -m unittest discover -s scripts/asr-components -p 'test_*.py' -v
+          node --test scripts/asr-components/publish.node-test.cjs
+      - name: Native regression controller tests
+        run: python -B -m unittest discover -s scripts/native-install-regression -p 'test_*.py' -v
+      - name: Frontend regression tests
+        run: pnpm test
+      - name: Rust regression tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+      - name: Native IPC fixture controller tests
+        run: python -B -m unittest discover -s scripts/native-install-regression -p 'test_*.py' -v
+
   build:
     name: Build ${{ matrix.label }}
     needs: prepare
@@ -161,21 +226,6 @@ jobs:
           shared-key: ${{ matrix.rust-target }}
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
-      - name: Optional ASR adapter tests (no ML packages or models)
-        run: python -m unittest discover -s scripts -p test_asr_worker.py
-      - name: Managed ASR packaging and publication guard tests
-        shell: bash
-        run: |
-          python -B -m unittest discover -s scripts/asr-components -p 'test_*.py' -v
-          node --test scripts/asr-components/publish.node-test.cjs
-      - name: Native regression controller tests
-        run: python -B -m unittest discover -s scripts/native-install-regression -p 'test_*.py' -v
-      - name: Frontend regression tests
-        run: pnpm test
-      - name: Rust regression tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
-      - name: Native IPC fixture controller tests
-        run: python -B -m unittest discover -s scripts/native-install-regression -p 'test_*.py' -v
       - name: Build and upload to the private draft
         uses: tauri-apps/tauri-action@v0
         env:
@@ -201,7 +251,7 @@ jobs:
         run: python scripts/native-install-regression/run.py --verify-production src-tauri/target/aarch64-apple-darwin/release/luma-subtitle
   publish:
     name: Verify all assets and publish once
-    needs: [prepare, build, gate]
+    needs: [prepare, build, gate, test]
     runs-on: ubuntu-latest
     permissions:
       contents: write
