@@ -58,6 +58,61 @@ jobs:
             const { prepareRelease } = require('./scripts/prepare-release.cjs');
             await prepareRelease({ github, context, core });
 
+  # The native IPC gate builds its fixture binary into an isolated target
+  # directory and shares no build artifacts with packaging, so it runs as a
+  # parallel job instead of serializing the build job. Publish still
+  # requires both the gate and the packaged builds to pass.
+  gate:
+    name: Native IPC gate (${{ matrix.label }})
+    needs: prepare
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Apple Silicon
+            platform: macos-latest
+            rust-target: aarch64-apple-darwin
+          - label: Windows x64
+            platform: windows-latest
+            rust-target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Checkout exact validated source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust-target }}
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          shared-key: ${{ matrix.rust-target }}
+      - name: Native regression controller tests
+        run: python -B -m unittest discover -s scripts/native-install-regression -p 'test_*.py' -v
+      - name: Gate pinned Windows source on native release IPC and candidate buffer A/B
+        if: runner.os == 'Windows'
+        run: python scripts/native-install-regression/run.py --ab
+      - name: Gate pinned macOS source on native release IPC
+        if: runner.os == 'macOS'
+        run: python scripts/native-install-regression/run.py
+      - name: Upload native installation gate evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-install-regression-release-${{ matrix.rust-target }}
+          path: native-install-regression-results/
+          if-no-files-found: warn
+
   build:
     name: Build ${{ matrix.label }}
     needs: prepare
@@ -99,6 +154,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.rust-target }}
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          shared-key: ${{ matrix.rust-target }}
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
       - name: Optional ASR adapter tests (no ML packages or models)
@@ -116,12 +176,6 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
       - name: Native IPC fixture controller tests
         run: python -B -m unittest discover -s scripts/native-install-regression -p 'test_*.py' -v
-      - name: Gate pinned Windows source on native release IPC and candidate buffer A/B
-        if: runner.os == 'Windows'
-        run: python scripts/native-install-regression/run.py --ab
-      - name: Gate pinned macOS source on native release IPC
-        if: runner.os == 'macOS'
-        run: python scripts/native-install-regression/run.py
       - name: Build and upload to the private draft
         uses: tauri-apps/tauri-action@v0
         env:
@@ -145,17 +199,9 @@ jobs:
       - name: Verify packaged macOS source build excludes fixture code
         if: runner.os == 'macOS'
         run: python scripts/native-install-regression/run.py --verify-production src-tauri/target/aarch64-apple-darwin/release/luma-subtitle
-      - name: Upload native installation gate evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: native-install-regression-release-${{ matrix.rust-target }}
-          path: native-install-regression-results/
-          if-no-files-found: warn
-
   publish:
     name: Verify all assets and publish once
-    needs: [prepare, build]
+    needs: [prepare, build, gate]
     runs-on: ubuntu-latest
     permissions:
       contents: write
