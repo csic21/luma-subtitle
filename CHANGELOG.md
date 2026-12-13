@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.9 — 2026-12-13
 
 ### Transcription reliability
 - Enable Silero VAD segmentation for every whisper.cpp pass (previously only on the hallucination retry), using the existing conservative parameters. Whole-file decoding could seek past speech after long silent stretches and drop sentences; VAD segmentation avoids that and is faster. Standard passes degrade to no-VAD with a visible notice if the VAD model cannot be prepared.
