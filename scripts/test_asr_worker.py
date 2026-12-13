@@ -6,6 +6,7 @@ Run from the repository root: python3 -B scripts/test_asr_worker.py
 import importlib.util
 import io
 import json
+import math
 import os
 from pathlib import Path, PureWindowsPath
 import struct
@@ -31,8 +32,17 @@ class Array(list):
     def __truediv__(self, scalar):
         return Array(value / scalar for value in self)
 
+    def __pow__(self, exponent):
+        return Array(value ** exponent for value in self)
 
-NUMPY = NS(float32="float32", frombuffer=lambda data, dtype: Array(struct.unpack("<" + "h" * (len(data) // 2), data)))
+
+NUMPY = NS(
+    float32="float32",
+    float64="float64",
+    frombuffer=lambda data, dtype: Array(struct.unpack("<" + "h" * (len(data) // 2), data)),
+    mean=lambda values: (sum(values) / len(values)) if len(values) else 0.0,
+    sqrt=math.sqrt,
+)
 
 
 class WorkerTests(unittest.TestCase):
@@ -450,6 +460,39 @@ class WorkerTests(unittest.TestCase):
     def test_empty_audio_transcription_is_successful_empty_result(self):
         self.assertEqual(w.qwen_segments(NS(text="", language="", time_stamps=None), 2), [])
         self.assertEqual(w.whisper_segments([], 2), [])
+
+    def test_qwen_chunk_offsets_stay_monotonic(self):
+        shifted, previous_end = w.shift_qwen_segments(
+            [{"start_ms": 0, "end_ms": 1000, "text": "a"}], 5000, 0)
+        self.assertEqual(shifted, [{"start_ms": 5000, "end_ms": 6000, "text": "a"}])
+        shifted, previous_end = w.shift_qwen_segments(
+            [{"start_ms": 0, "end_ms": 500, "text": "b"}], 5900, previous_end)
+        self.assertEqual(shifted[0]["start_ms"], 6000)
+        self.assertGreater(shifted[0]["end_ms"], shifted[0]["start_ms"])
+        self.assertEqual(previous_end, shifted[0]["end_ms"])
+
+    def test_qwen_chunks_split_long_audio_near_quiet_points(self):
+        try:
+            import numpy
+        except ImportError:
+            self.skipTest("numpy not available")
+        sr = w.SAMPLE_RATE
+        audio = numpy.full(70 * sr, 0.2, dtype=numpy.float32)
+        audio[24 * sr:29 * sr] = 0
+        audio[49 * sr:54 * sr] = 0
+        chunks = w.qwen_audio_chunks(audio, numpy)
+        self.assertGreaterEqual(len(chunks), 3)
+        self.assertEqual(chunks[0][0], 0)
+        ends = [start + len(chunk) for start, chunk in chunks]
+        self.assertEqual(ends[-1], len(audio))
+        for (start, _), end in zip(chunks, ends):
+            self.assertLess(start, end)
+        starts = [start / sr for start, _ in chunks[1:]]
+        self.assertTrue(any(20 <= start <= 30 for start in starts))
+        self.assertTrue(any(45 <= start <= 55 for start in starts))
+        short = w.qwen_audio_chunks(audio[:20 * sr], numpy)
+        self.assertEqual(len(short), 1)
+        self.assertEqual(short[0][0], 0)
 
     def test_wave_is_validated_and_decoded_without_ffmpeg(self):
         array, duration = w.read_audio(str(self.audio), NUMPY)

@@ -121,6 +121,7 @@ Whisper 模型可以放在任意位置，在应用内选择模型文件即可。
 | base | `ggml-base.bin` | 142 MiB | https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin |
 | small | `ggml-small.bin` | 466 MiB | https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin |
 | large-v3-turbo-q5_0 | `ggml-large-v3-turbo-q5_0.bin` | 547 MiB | https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin |
+| large-v3-q5_0 | `ggml-large-v3-q5_0.bin` | 1031 MiB | https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin |
 
 ## 可选转写引擎（实验性）
 

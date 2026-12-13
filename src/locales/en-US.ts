@@ -273,6 +273,7 @@ export const enUS = {
     "model.base": "base · 142 MiB · quick test",
     "model.downloaded": "Downloaded",
     "model.largeTurbo": "large-v3-turbo-q5_0 · 547 MiB · high accuracy",
+    "model.largeV3": "large-v3-q5_0 · 1031 MiB · full model, highest accuracy",
     "model.small": "small · 466 MiB · more accurate",
     "model.tiny": "tiny · 75 MiB · fastest",
     "model.hyMt318b": "Hy-MT3 1.8B Q8_0 · 1.8 GB · default local translation",

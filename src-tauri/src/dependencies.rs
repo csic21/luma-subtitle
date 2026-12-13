@@ -83,6 +83,10 @@ const WHISPER_MODEL_PRESETS: &[WhisperModelPreset] = &[
         id: "large-v3-turbo-q5_0",
         file_name: "ggml-large-v3-turbo-q5_0.bin",
     },
+    WhisperModelPreset {
+        id: "large-v3-q5_0",
+        file_name: "ggml-large-v3-q5_0.bin",
+    },
 ];
 #[derive(Clone, Copy)]
 struct WhisperModelPreset {

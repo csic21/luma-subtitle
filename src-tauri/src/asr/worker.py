@@ -539,6 +539,53 @@ def qwen_segments(result, duration):
     return segments
 
 
+def qwen_audio_chunks(audio, numpy, sample_rate=SAMPLE_RATE, target_seconds=25.0):
+    """Split long audio near quiet points before Qwen inference.
+
+    Whole-file Qwen decoding degrades sharply on long inputs (dropped
+    content past roughly 30 seconds), so long audio is transcribed in
+    bounded chunks snapped to the quietest nearby 200ms window. Short
+    audio stays a single chunk. Returns (start_sample, chunk) pairs that
+    tile the input without gaps.
+    """
+    total = len(audio)
+    if total <= 30 * sample_rate:
+        return [(0, audio)]
+    frame = sample_rate // 100  # 10ms frames
+    frames = total // frame
+    trimmed = audio[:frames * frame].reshape(frames, frame)
+    rms = numpy.sqrt(numpy.mean(trimmed.astype(numpy.float64) ** 2, axis=1))
+    window = 20  # 200ms smoothing
+    cumulative = numpy.concatenate(([0.0], numpy.cumsum(rms)))
+    smooth = (cumulative[window:] - cumulative[:-window]) / window
+    total_seconds = total / sample_rate
+    bounds = [0]
+    target = target_seconds
+    while target < total_seconds - 5.0:
+        lo = max(0, int((target - 5.0) * sample_rate / frame))
+        hi = min(len(smooth), int((target + 5.0) * sample_rate / frame))
+        if hi > lo:
+            center_frame = lo + int(numpy.argmin(smooth[lo:hi])) + window // 2
+            boundary = center_frame * frame
+            if boundary - bounds[-1] >= 10 * sample_rate:
+                bounds.append(boundary)
+        target += target_seconds
+    bounds.append(total)
+    return [(start, audio[start:end]) for start, end in zip(bounds[:-1], bounds[1:])]
+
+
+def shift_qwen_segments(segments, offset_ms, previous_end_ms):
+    """Offset chunk-local cue times and keep the merged timeline monotonic."""
+    shifted = []
+    previous_end = previous_end_ms
+    for segment in segments:
+        start = max(segment["start_ms"] + offset_ms, previous_end)
+        end = max(segment["end_ms"] + offset_ms, start + 1)
+        shifted.append({"start_ms": start, "end_ms": end, "text": segment["text"]})
+        previous_end = end
+    return shifted, previous_end
+
+
 class Worker:
     def __init__(self):
         self.key = None
@@ -637,13 +684,26 @@ class Worker:
                 "event": "progress", "message": "Transcribing audio", "progress": progress,
                 "backend": config["backend"], "device": info["device"]}))
         else:
+            segments = []
+            previous_end = 0
             with stage_heartbeat(emit, config["backend"], info["device"]):
-                results = self.model.transcribe(audio=(audio, SAMPLE_RATE), language=selected_language, return_time_stamps=True)
-            if not isinstance(results, (list, tuple)) or len(results) != 1:
-                raise WorkerError("invalid_result", "Qwen returned an unexpected number of results for one audio file.")
+                for start_sample, chunk in qwen_audio_chunks(audio, numpy):
+                    if float(numpy.sqrt(numpy.mean(chunk.astype(numpy.float64) ** 2))) < 1e-4:
+                        continue  # pure-silence chunk; nothing to transcribe
+                    results = self.model.transcribe(audio=(chunk, SAMPLE_RATE), language=selected_language, return_time_stamps=True)
+                    if not isinstance(results, (list, tuple)) or len(results) != 1:
+                        raise WorkerError("invalid_result", "Qwen returned an unexpected number of results for one audio file.")
+                    chunk_segments = qwen_segments(results[0], len(chunk) / SAMPLE_RATE)
+                    offset_ms = round(start_sample * 1000 / SAMPLE_RATE)
+                    shifted, previous_end = shift_qwen_segments(chunk_segments, offset_ms, previous_end)
+                    segments.extend(shifted)
+                    emit({"event": "progress", "message": "Transcribing audio",
+                          "progress": (start_sample + len(chunk)) / len(audio),
+                          "backend": config["backend"], "device": info["device"]})
             if globals().get("LUMA_MANAGED_QWEN_RUNTIME", False):
                 luma_check_numba_workqueue(require_initialized=True)
-            segments = qwen_segments(results[0], duration)
+            if not segments:
+                raise WorkerError("invalid_result", "Qwen returned no transcribed segments.")
         return {"id": request.get("id"), "event": "result", "segments": segments,
                 "backend": config["backend"], "device": info["device"], "reused": reused,
                 "load_seconds": load_seconds, "inference_seconds": time.perf_counter() - started}

@@ -38,7 +38,7 @@ fn runtime() -> tokio::runtime::Runtime {
 fn embedded_legacy_artifacts_are_complete_and_immutable() {
     let artifacts = trust::catalog().unwrap();
     let mut ids = std::collections::HashSet::new();
-    assert_eq!(artifacts.len(), 19);
+    assert_eq!(artifacts.len(), 20);
     for item in &artifacts {
         trust::validate_artifact(item).unwrap();
         assert!(ids.insert(&item.id));

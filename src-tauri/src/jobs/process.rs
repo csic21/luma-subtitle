@@ -104,31 +104,32 @@ pub(super) async fn transcribe_audio(
         .arg("-of")
         .arg(output_base);
 
-    if matches!(mode, TranscriptionMode::ConservativeRetry) {
-        let vad_model = ensure_whisper_vad_model(app)
-            .await
-            .map_err(|error| JobError::failed(format!("准备 VAD 模型失败: {error}")))?;
-        command
-            .arg("--vad")
-            .arg("--vad-model")
-            .arg(vad_model)
-            .arg("--vad-threshold")
-            .arg("0.35")
-            .arg("--vad-min-speech-duration-ms")
-            .arg("150")
-            .arg("--vad-min-silence-duration-ms")
-            .arg("500")
-            .arg("--vad-max-speech-duration-s")
-            .arg("30")
-            .arg("--vad-speech-pad-ms")
-            .arg("200")
-            .arg("--suppress-nst")
-            .arg("--entropy-thold")
-            .arg("2.0")
-            .arg("--logprob-thold")
-            .arg("-0.5")
-            .arg("--no-speech-thold")
-            .arg("0.7");
+    // VAD segmentation runs on every pass: whole-file whisper.cpp decoding
+    // can seek past speech after long silent stretches, while VAD segments
+    // the audio first and is faster. Standard mode degrades to no-VAD if
+    // the VAD model cannot be prepared; the conservative retry still fails
+    // loudly because its recovery depends on VAD.
+    let vad_model = match ensure_whisper_vad_model(app).await {
+        Ok(path) => Some(path),
+        Err(error) => {
+            if matches!(mode, TranscriptionMode::ConservativeRetry) {
+                return Err(JobError::failed(format!("准备 VAD 模型失败: {error}")));
+            }
+            let (stage, start, _) = mode.progress_range();
+            publish_job_event(
+                app,
+                JobEventDraft::running(
+                    job_id,
+                    stage,
+                    format!("VAD 模型不可用（{error}），本次转写不使用 VAD 分段"),
+                    start,
+                ),
+            );
+            None
+        }
+    };
+    for arg in whisper_vad_args(mode, vad_model.as_deref()) {
+        command.arg(arg);
     }
 
     ensure_not_cancelled(&cancel)?;
@@ -172,6 +173,49 @@ fn missing_binary_message(name: &str) -> String {
         "src-tauri/resources/bin"
     };
     format!("未找到 {binary_name}，请放入 {resource_dir} 或加入 PATH")
+}
+
+fn whisper_vad_args(mode: TranscriptionMode, vad_model: Option<&Path>) -> Vec<std::ffi::OsString> {
+    let Some(vad_model) = vad_model else {
+        return Vec::new();
+    };
+    let mut args: Vec<std::ffi::OsString> = ["--vad", "--vad-model"]
+        .iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+    args.push(vad_model.as_os_str().to_owned());
+    args.extend(
+        [
+            "--vad-threshold",
+            "0.35",
+            "--vad-min-speech-duration-ms",
+            "150",
+            "--vad-min-silence-duration-ms",
+            "500",
+            "--vad-max-speech-duration-s",
+            "30",
+            "--vad-speech-pad-ms",
+            "200",
+        ]
+        .iter()
+        .map(std::ffi::OsString::from),
+    );
+    if matches!(mode, TranscriptionMode::ConservativeRetry) {
+        args.extend(
+            [
+                "--suppress-nst",
+                "--entropy-thold",
+                "2.0",
+                "--logprob-thold",
+                "-0.5",
+                "--no-speech-thold",
+                "0.7",
+            ]
+            .iter()
+            .map(std::ffi::OsString::from),
+        );
+    }
+    args
 }
 
 impl TranscriptionMode {
@@ -313,9 +357,11 @@ async fn run_process(
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{run_process, JobError, TranscriptionMode};
+    use super::{run_process, whisper_vad_args, JobError, TranscriptionMode};
     use std::{
-        fs, process,
+        fs,
+        path::Path,
+        process,
         sync::{
             atomic::{AtomicBool, Ordering},
             Arc,
@@ -372,6 +418,31 @@ mod tests {
             assert!(matches!(result, Err(JobError::Cancelled)));
             assert!(started.elapsed() < Duration::from_secs(2));
         });
+    }
+
+    #[test]
+    fn vad_args_apply_to_every_pass_and_conservative_extras_only_to_retry() {
+        let vad = Path::new("/models/ggml-silero-v6.2.0.bin");
+        let standard = whisper_vad_args(TranscriptionMode::Standard, Some(vad));
+        let standard: Vec<String> = standard
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(standard.contains(&"--vad".to_string()));
+        assert!(standard.contains(&"/models/ggml-silero-v6.2.0.bin".to_string()));
+        assert!(!standard.contains(&"--suppress-nst".to_string()));
+
+        let retry = whisper_vad_args(TranscriptionMode::ConservativeRetry, Some(vad));
+        let retry: Vec<String> = retry
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(retry.contains(&"--vad".to_string()));
+        assert!(retry.contains(&"--suppress-nst".to_string()));
+        assert!(retry.contains(&"--no-speech-thold".to_string()));
+
+        assert!(whisper_vad_args(TranscriptionMode::Standard, None).is_empty());
+        assert!(whisper_vad_args(TranscriptionMode::ConservativeRetry, None).is_empty());
     }
 
     #[test]

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Transcription reliability
+- Enable Silero VAD segmentation for every whisper.cpp pass (previously only on the hallucination retry), using the existing conservative parameters. Whole-file decoding could seek past speech after long silent stretches and drop sentences; VAD segmentation avoids that and is faster. Standard passes degrade to no-VAD with a visible notice if the VAD model cannot be prepared.
+- Add the full large-v3 Q5_0 Whisper preset (1031 MiB) alongside large-v3-turbo for higher Japanese/Korean accuracy.
+- Chunk long audio in the Qwen3-ASR worker (bounded ~25s chunks snapped to quiet points, pure-silence chunks skipped). Whole-file Qwen decoding dropped content on long inputs; chunked decoding restores completeness.
+
 ## 1.2.8 — 2026-12-12
 
 ### Local translation model

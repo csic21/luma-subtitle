@@ -88,5 +88,10 @@ export const whisperModelPresets: ModelPresetView[] = [
     labelKey: "model.largeTurbo",
     fileName: "ggml-large-v3-turbo-q5_0.bin",
   },
+  {
+    id: "large-v3-q5_0",
+    labelKey: "model.largeV3",
+    fileName: "ggml-large-v3-q5_0.bin",
+  },
 ];
 

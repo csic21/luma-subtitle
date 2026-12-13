@@ -273,6 +273,7 @@ export const zhCN = {
     "model.base": "base · 142 MiB · 快速测试",
     "model.downloaded": "已下载",
     "model.largeTurbo": "large-v3-turbo-q5_0 · 547 MiB · 高精度",
+    "model.largeV3": "large-v3-q5_0 · 1031 MiB · 完整版最高精度",
     "model.small": "small · 466 MiB · 更准",
     "model.tiny": "tiny · 75 MiB · 最快",
     "model.hyMt318b": "Hy-MT3 1.8B Q8_0 · 1.8 GB · 默认本地翻译",
