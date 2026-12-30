@@ -457,6 +457,65 @@ pub fn parse_whisper_json(body: str) -> Vec<SubtitleSegment> fails { SubtitleErr
     segments
 }
 
+pub fn parse_tinyasr_json(body: str) -> Vec<SubtitleSegment> fails { SubtitleError } {
+    let root = std.json.Cursor.new(std.bytes.of_str(body).view_of())
+    let segs_opt = root.get_field("segments") catch {
+        e => fail SubtitleError { message: "解析 TinyASR JSON 失败: ${e.format()}" }
+    }
+    let .Some(arr) = segs_opt else {
+        fail SubtitleError { message: "TinyASR JSON 缺少 segments 字段" }
+    }
+    let segments: Vec<SubtitleSegment> = []
+    let next_id: u64 = 1
+    let a = arr
+    while true {
+        let elem_opt = a.next_elem() catch {
+            e => fail SubtitleError { message: "解析 TinyASR segments 数组失败: ${e.format()}" }
+        }
+        let .Some(item) = elem_opt else { break }
+        let raw_text = match item.get_field("text") catch { _ => .None } {
+            .Some(tc) => tc.as_str() catch { _ => "" }
+            .None => ""
+        }
+        let text = normalize_subtitle_text(raw_text)
+        if text.is_empty() {
+            continue
+        }
+        let start_ms: u64 = match item.get_field("start_ms") catch { _ => .None } {
+            .Some(sc) => sc.as_u64() catch { _ => 0 }
+            .None => {
+                let start_sec = match item.get_field("start") catch { _ => .None } {
+                    .Some(sf) => sf.as_f64() catch { _ => 0.0 }
+                    .None => 0.0
+                }
+                if start_sec < 0.0 { 0 } else { (start_sec * 1000.0).to_u64() }
+            }
+        }
+        let raw_end_ms: u64 = match item.get_field("end_ms") catch { _ => .None } {
+            .Some(ec) => ec.as_u64() catch { _ => start_ms + 1 }
+            .None => {
+                let end_sec = match item.get_field("end") catch { _ => .None } {
+                    .Some(ef) => ef.as_f64() catch { _ => 0.0 }
+                    .None => 0.0
+                }
+                if end_sec < 0.0 { start_ms + 1 } else { (end_sec * 1000.0).to_u64() }
+            }
+        }
+        let safe_end = if raw_end_ms <= start_ms { start_ms + 1 } else { raw_end_ms }
+        segments.push(SubtitleSegment {
+            id: next_id
+            start_ms: start_ms
+            end_ms: safe_end
+            text: text
+        })
+        next_id += 1
+    }
+    if segments.is_empty() {
+        fail SubtitleError { message: "TinyASR JSON 中没有可导入的字幕条目" }
+    }
+    segments
+}
+
 fn find_translation(translations: [TranslatedSegment], id: u64) -> Option<str> {
     for i in 0..translations.len() {
         if translations[i].id == id {

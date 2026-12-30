@@ -186,7 +186,7 @@ test "translation chunking saves checkpoint and resumes cleanly from failure" {
 }
 
 test "desktop ui state handles file picker import cue edit and export with Host.Memory" {
-    provide { std.sys.MemFs, std.sys.Process.Test, ui.desktop.Host.Memory, CompleteRemainingTransport, MockUpdateTransport } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, ui.desktop.Host.Memory, CompleteRemainingTransport, MockUpdateTransport } {
         let srt_path = "/media/demo.srt"
         let out_path = "/media/demo.ass"
         std.sys.Fs.make_dir_all("/media")?
@@ -206,6 +206,10 @@ test "desktop ui state handles file picker import cue edit and export with Host.
         // Edit cue #1 translation and switch to ASS + bilingual
         state.cue_edit_field.set("你好 Blood")
         handle_msg(mut state, Msg.ApplyCueEdit)
+        handle_msg(mut state, Msg.SetAsrEngine(1))
+        assert state.settings.asr_engine == "tinyasr"
+        handle_msg(mut state, Msg.SetAsrEngine(0))
+        assert state.settings.asr_engine == "whisper"
         handle_msg(mut state, Msg.SetExportFormat(2))
         handle_msg(mut state, Msg.SetBilingualMode(2))
 
@@ -290,7 +294,7 @@ test "mock update check download and sha256 verification flow" {
 }
 
 test "desktop ui CheckForUpdate updates state and banner" {
-    provide { std.sys.MemFs, std.sys.Process.Test, ui.desktop.Host.Memory, CompleteRemainingTransport, MockUpdateTransport } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, ui.desktop.Host.Memory, CompleteRemainingTransport, MockUpdateTransport } {
         let state = AppState { settings_path: "/cfg/settings.json" }
         handle_msg(mut state, Msg.CheckForUpdate)
         assert state.update_has_new
@@ -298,4 +302,108 @@ test "desktop ui CheckForUpdate updates state and banner" {
         assert state.update_notes == "Bug fixes and faster Blood startup"
         assert state.update_asset is .Some(_)
     }
+}
+
+test "tinyasr settings serialization and legacy json backward compatibility" {
+    provide { std.sys.MemFs } {
+        // Old settings.json without asr_engine or tinyasr_* fields must decode cleanly with defaults
+        let legacy_path = "/cfg/legacy/settings.json"
+        let legacy_json = "{\"ffmpeg_path\":\"/opt/ffmpeg\",\"whisper_bin_path\":\"whisper-cli\",\"model\":\"gpt-4o-mini\"}"
+        std.sys.Fs.make_dir_all("/cfg/legacy")?
+        std.sys.Fs.write_atomic(legacy_path, std.bytes.of_str(legacy_json).view_of())?
+        let loaded_legacy = load_settings(legacy_path)
+        assert loaded_legacy.ffmpeg_path == "/opt/ffmpeg"
+        assert loaded_legacy.asr_engine == "whisper"
+        assert loaded_legacy.tinyasr_bin_path == "tinyasr-cli"
+        assert loaded_legacy.tinyasr_language == "en"
+
+        // Round-trip TinyASR settings
+        let ta_path = "/cfg/tinyasr/settings.json"
+        let ta_cfg = Settings {
+            asr_engine: "tinyasr"
+            tinyasr_bin_path: "/usr/local/bin/tinyasr-cli"
+            tinyasr_model_dir: "/models/tinyasr"
+            tinyasr_language: "JA"
+        }
+        save_settings(ta_path, ta_cfg)?
+        let reloaded = load_settings(ta_path)
+        assert reloaded.asr_engine == "tinyasr"
+        assert reloaded.tinyasr_bin_path == "/usr/local/bin/tinyasr-cli"
+        assert reloaded.tinyasr_model_dir == "/models/tinyasr"
+        assert reloaded.tinyasr_language == "ja"
+    }
+}
+
+test "tinyasr json parser converts timestamps and skips empty segments" {
+    let raw = "{\"engine\":\"tinyasr\",\"version\":10,\"language\":\"zh\",\"segments\":[{\"id\":1,\"start\":0.5,\"end\":2.25,\"start_ms\":500,\"end_ms\":2250,\"text\":\"  你好世界  \"},{\"id\":2,\"start_ms\":2300,\"end_ms\":2500,\"text\":\"   \"},{\"id\":3,\"start\":3.1,\"end\":5.6,\"text\":\"Second cue\"}]}"
+    let segs = parse_tinyasr_json(raw)?
+    assert segs.len() == 2
+    assert segs[0].id == 1
+    assert segs[0].start_ms == 500
+    assert segs[0].end_ms == 2250
+    assert segs[0].text == "你好世界"
+    assert segs[1].id == 2
+    assert segs[1].start_ms == 3100
+    assert segs[1].end_ms == 5600
+    assert segs[1].text == "Second cue"
+}
+
+test "tinyasr model catalog urls pinned revision and sha256 verification" {
+    let vad = tinyasr_vad_spec()
+    assert vad.url.contains(TINYASR_HF_REVISION)
+    assert vad.url.ends_with("/silero_vad.onnx.gz")
+    assert vad.gzip_sha256 == "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13"
+
+    let packs = tinyasr_model_packs()
+    assert packs.len() == 6
+    assert find_tinyasr_pack("en") is .Some(p) && p.id == "en-es-it-pt"
+    assert find_tinyasr_pack("zh-CN") is .Some(p) && p.id == "zh"
+    assert find_tinyasr_pack("cantonese") is .Some(p) && p.id == "yue"
+    assert find_tinyasr_pack("fr") is .Some(p) && p.id == "fr-de"
+    assert find_tinyasr_pack("unknown-lang") is .None
+
+    provide { std.sys.MemFs } {
+        let payload = "tinyasr-model-checksum-test"
+        let expected = sha256_hex_of_bytes(std.bytes.of_str(payload).view_of())
+        std.sys.Fs.make_dir_all("/tinyasr")?
+        std.sys.Fs.write_atomic("/tinyasr/test.gz", std.bytes.of_str(payload).view_of())?
+        verify_file_sha256("/tinyasr/test.gz", expected)?
+        let mismatch_failed = try {
+            verify_file_sha256("/tinyasr/test.gz", "0000000000000000000000000000000000000000000000000000000000000000")?
+            false
+        } catch {
+            _ => true
+        }
+        assert mismatch_failed
+    }
+}
+
+test "tinyasr cli command builder binary candidates and cli flag parsing" {
+    let cands = tinyasr_bin_search_candidates("tinyasr-cli", "/home/alice", "/home/alice/.config/luma-subtitle")
+    assert cands.len() == 8
+    assert cands[0] == "./tinyasr-cli"
+    assert cands[2] == "/Applications/Luma Subtitle.app/Contents/MacOS/tinyasr-cli"
+    assert cands[4] == "/home/alice/.luma-subtitle/tools/tinyasr-cli"
+
+    let cmd = tinyasr_transcribe_cmd("/bin/tinyasr-cli", "/models/tinyasr", "/tmp/a.wav", "/tmp/out.json", "zh-CN")
+    assert cmd.program == "/bin/tinyasr-cli"
+    assert cmd.args.len() == 8
+    assert cmd.args[0] == "--model-dir"
+    assert cmd.args[1] == "/models/tinyasr"
+    assert cmd.args[6] == "--language"
+    assert cmd.args[7] == "zh"
+
+    let parsed_opt = parse_cli_transcribe_args(["transcribe", "--engine", "tinyasr", "--language", "ja", "/v/demo.mp4", "/v/demo.srt"])
+    let .Some(parsed) = parsed_opt else { assert false; return }
+    assert parsed.media_path == "/v/demo.mp4"
+    assert parsed.out_path is .Some(o) && o == "/v/demo.srt"
+    let overridden = apply_cli_asr_overrides(default_settings(), parsed)
+    assert overridden.asr_engine == "tinyasr"
+    assert overridden.tinyasr_language == "ja"
+
+    let parsed_eq_opt = parse_cli_transcribe_args(["pipeline", "--engine=tinyasr", "-l", "cantonese", "/v/a.mp4"])
+    let .Some(parsed_eq) = parsed_eq_opt else { assert false; return }
+    let ov2 = apply_cli_asr_overrides(default_settings(), parsed_eq)
+    assert ov2.asr_engine == "tinyasr"
+    assert ov2.tinyasr_language == "yue"
 }

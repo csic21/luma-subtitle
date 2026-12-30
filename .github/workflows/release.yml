@@ -118,6 +118,22 @@ jobs:
           Write-Host "--- PATH entries mentioning mingw/msys/llvm/strawberry ---"
           ($env:PATH -split ';') | Where-Object { $_ -match '(?i)mingw|msys|llvm|strawberry' }
 
+      - name: Set up Rust toolchain (for tinyasr-cli)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test & Build tinyasr-cli (zero-dependency Rust wrapper)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path tools/tinyasr-cli/Cargo.toml --offline
+          cargo build --manifest-path tools/tinyasr-cli/Cargo.toml --release --offline
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            ./tools/tinyasr-cli/target/release/tinyasr-cli.exe --version
+            ./tools/tinyasr-cli/target/release/tinyasr-cli.exe --help >/dev/null
+          else
+            ./tools/tinyasr-cli/target/release/tinyasr-cli --version
+            ./tools/tinyasr-cli/target/release/tinyasr-cli --help >/dev/null
+          fi
       - name: Check, Test & Build
         shell: bash
         run: |
@@ -134,8 +150,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist stage
-          cp "${{ matrix.bin }}" README.md README.zh-CN.md CHANGELOG.md stage/
-          chmod +x "stage/${{ matrix.bin }}"
+          cp "${{ matrix.bin }}" "tools/tinyasr-cli/target/release/tinyasr-cli" README.md README.zh-CN.md CHANGELOG.md stage/
+          chmod +x "stage/${{ matrix.bin }}" "stage/tinyasr-cli"
           ARCHIVE="luma-subtitle-${{ steps.meta.outputs.tag }}-${{ matrix.platform }}.tar.gz"
           tar -czf "dist/$ARCHIVE" -C stage .
           ls -lh "dist/$ARCHIVE"
@@ -151,7 +167,8 @@ jobs:
           rm -rf dmg-stage dist
           mkdir -p "dmg-stage/$APP/Contents/MacOS" "dmg-stage/$APP/Contents/Resources" dist
           cp "${{ matrix.bin }}" "dmg-stage/$APP/Contents/MacOS/luma_subtitle"
-          chmod +x "dmg-stage/$APP/Contents/MacOS/luma_subtitle"
+          cp "tools/tinyasr-cli/target/release/tinyasr-cli" "dmg-stage/$APP/Contents/MacOS/tinyasr-cli"
+          chmod +x "dmg-stage/$APP/Contents/MacOS/luma_subtitle" "dmg-stage/$APP/Contents/MacOS/tinyasr-cli"
           cp packaging/AppIcon.icns "dmg-stage/$APP/Contents/Resources/AppIcon.icns"
           python3 - "$VERSION" "dmg-stage/$APP/Contents/Info.plist" <<'PY'
           import plistlib, sys
@@ -189,6 +206,7 @@ jobs:
           codesign --verify --deep --strict "$MNT/$APP"
           plutil -p "$MNT/$APP/Contents/Info.plist"
           "$MNT/$APP/Contents/MacOS/luma_subtitle" version
+          "$MNT/$APP/Contents/MacOS/tinyasr-cli" --version
           printf '1\n00:00:00,500 --> 00:00:02,000\nHello DMG\n\n' > smoke_in.srt
           "$MNT/$APP/Contents/MacOS/luma_subtitle" convert smoke_in.srt smoke_out.vtt
           grep -q "WEBVTT" smoke_out.vtt
@@ -202,7 +220,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
-          Copy-Item "${{ matrix.bin }}", "README.md", "README.zh-CN.md", "CHANGELOG.md" -Destination stage/
+          Copy-Item "${{ matrix.bin }}", "tools/tinyasr-cli/target/release/tinyasr-cli.exe", "README.md", "README.zh-CN.md", "CHANGELOG.md" -Destination stage/
           $archive = "luma-subtitle-${{ steps.meta.outputs.tag }}-${{ matrix.platform }}.zip"
           Compress-Archive -Path "stage/*" -DestinationPath "dist/$archive" -Force
           Get-Item "dist/$archive"
@@ -298,6 +316,3 @@ jobs:
             gh release edit "$TAG" --draft=false --title "Luma Subtitle $TAG (Blood Native Edition)"
           else
             gh release create "$TAG" release-assets/* \
-              --title "Luma Subtitle $TAG (Blood Native Edition)" \
-              --notes "Native Blood v0.0.27 desktop + CLI release (zero Tauri / zero WebView). Includes built-in update.json checker with SHA-256 verification. See CHANGELOG.md for full details."
-          fi
