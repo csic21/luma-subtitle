@@ -1,0 +1,303 @@
+namespace luma_subtitle
+
+pub const APP_VERSION: str = "2.0.0"
+pub const UPDATE_MANIFEST_URL: str = "https://github.com/csic21/luma-subtitle/releases/latest/download/update.json"
+pub const RELEASES_PAGE_URL: str = "https://github.com/csic21/luma-subtitle/releases"
+
+@derive(std.Eq, std.Show)
+pub struct UpdateError {
+    pub message: str
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct UpdateAsset {
+    pub name: str
+    pub url: str
+    pub sha256: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct UpdateManifest {
+    pub version: str
+    pub tag: str
+    pub notes: str
+    pub macos_arm64: Option<UpdateAsset>
+    pub linux_x86_64: Option<UpdateAsset>
+    pub windows_x86_64: Option<UpdateAsset>
+}
+
+@derive(std.Eq, std.Show)
+pub struct UpdateCheckResult {
+    pub current_version: str
+    pub latest_version: str
+    pub has_update: bool
+    pub tag: str
+    pub notes: str
+    pub release_url: str
+    pub asset: Option<UpdateAsset>
+}
+
+/// Swappable update transport: production uses system curl (audited OS TLS),
+/// while unit tests inject deterministic manifests and payload bytes.
+pub service UpdateTransport default CurlUpdateTransport {
+    fn fetch_text(url: str) -> str fails { UpdateError }
+    fn download_file(url: str, dest_path: str) fails { UpdateError }
+}
+
+pub layer CurlUpdateTransport: UpdateTransport needs { std.sys.Process, std.sys.Fs } {
+    fn fetch_text(url: str) -> str fails { UpdateError } {
+        let cmd = std.sys.Command {
+            program: "curl"
+            args: [
+                "-fsSL",
+                "--max-time", "30",
+                "-H", "User-Agent: luma-subtitle/$APP_VERSION",
+                url.clone(),
+            ]
+            cwd: ""
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 35000000000
+        }
+        let out = std.sys.Process.run_status(cmd) catch {
+            e => fail UpdateError { message: "启动 curl 检查更新失败: $e" }
+        }
+        match out.status {
+            .Code(0) => out.stdout
+            _ => fail UpdateError { message: "获取更新清单失败: ${out.stderr.trim()}" }
+        }
+    }
+
+    fn download_file(url: str, dest_path: str) fails { UpdateError } {
+        if parent_dir(dest_path) is .Some(dir) {
+            std.sys.Fs.make_dir_all(dir) catch {
+                e => fail UpdateError { message: "创建更新下载目录失败: $e" }
+            }
+        }
+        let cmd = std.sys.Command {
+            program: "curl"
+            args: ["-fsSL", "--retry", "3", "-o", dest_path.clone(), url.clone()]
+            cwd: ""
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 0
+        }
+        let out = std.sys.Process.run_status(cmd) catch {
+            e => fail UpdateError { message: "启动 curl 下载更新包失败: $e" }
+        }
+        match out.status {
+            .Code(0) => ()
+            _ => fail UpdateError { message: "下载更新包失败: ${out.stderr.trim()}" }
+        }
+    }
+}
+
+pub fn current_platform_key() -> str {
+    match std.os.target() {
+        .MacOs => "macos-arm64"
+        .Windows => "windows-x86_64"
+        _ => "linux-x86_64"
+    }
+}
+
+pub fn parse_semver_tuple(raw: str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let start: u64 = if trimmed.byte(0) == 'v' || trimmed.byte(0) == 'V' { 1 } else { 0 }
+    if start >= trimmed.len() {
+        return .None
+    }
+    let end = trimmed.len()
+    for i in start..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '-' || b == '+' {
+            end = i
+            break
+        }
+    }
+    let core = trimmed[start..end]
+    if core.is_empty() {
+        return .None
+    }
+    let parts: Vec<u64> = []
+    let seg_start: u64 = 0
+    for i in 0..(core.len() + 1) {
+        let at_end = i == core.len()
+        if at_end || core.byte(i) == '.' {
+            if i == seg_start {
+                return .None
+            }
+            let num_opt = parse_u64_digits(core[seg_start..i])
+            let .Some(num) = num_opt else { return .None }
+            parts.push(num)
+            seg_start = i + 1
+        }
+    }
+    if parts.is_empty() || parts.len() > 3 {
+        return .None
+    }
+    let major = parts[0]
+    let minor: u64 = if parts.len() > 1 { parts[1] } else { 0 }
+    let patch: u64 = if parts.len() > 2 { parts[2] } else { 0 }
+    .Some((major, minor, patch))
+}
+
+pub fn is_newer_version(current: str, latest: str) -> bool {
+    let .Some((c_maj, c_min, c_pat)) = parse_semver_tuple(current) else { return false }
+    let .Some((l_maj, l_min, l_pat)) = parse_semver_tuple(latest) else { return false }
+    if l_maj != c_maj {
+        return l_maj > c_maj
+    }
+    if l_min != c_min {
+        return l_min > c_min
+    }
+    l_pat > c_pat
+}
+
+fn parse_update_asset_cursor(c: std.json.Cursor) -> Option<UpdateAsset> {
+    let name = match c.get_field("name") catch { _ => .None } {
+        .Some(nc) => nc.as_str() catch { _ => "" }
+        .None => ""
+    }
+    let url = match c.get_field("url") catch { _ => .None } {
+        .Some(uc) => uc.as_str() catch { _ => "" }
+        .None => ""
+    }
+    let sha256 = match c.get_field("sha256") catch { _ => .None } {
+        .Some(sc) => sc.as_str() catch { _ => "" }
+        .None => ""
+    }
+    if name.trim().is_empty() || url.trim().is_empty() || sha256.trim().is_empty() {
+        return .None
+    }
+    .Some(UpdateAsset {
+        name: name.trim().clone()
+        url: url.trim().clone()
+        sha256: sha256.trim().lower()
+    })
+}
+
+pub fn parse_update_manifest(json_text: str) -> UpdateManifest fails { UpdateError } {
+    let root = std.json.Cursor.new(std.bytes.of_str(json_text).view_of())
+    let kind = root.kind() catch {
+        e => fail UpdateError { message: "解析 update.json 失败: ${e.format()}" }
+    }
+    if kind != .Object {
+        fail UpdateError { message: "update.json 顶层必须为 JSON 对象" }
+    }
+    let version = match root.get_field("version") catch { _ => .None } {
+        .Some(vc) => vc.as_str() catch { _ => "" }
+        .None => ""
+    }
+    if version.trim().is_empty() {
+        fail UpdateError { message: "update.json 缺少有效的 version 字段" }
+    }
+    let tag = match root.get_field("tag") catch { _ => .None } {
+        .Some(tc) => tc.as_str() catch { _ => "v${version.trim()}" }
+        .None => "v${version.trim()}"
+    }
+    let notes = match root.get_field("notes") catch { _ => .None } {
+        .Some(nc) => nc.as_str() catch { _ => "" }
+        .None => ""
+    }
+    let macos_arm64: Option<UpdateAsset> = .None
+    let linux_x86_64: Option<UpdateAsset> = .None
+    let windows_x86_64: Option<UpdateAsset> = .None
+    if (root.get_field("assets") catch { _ => .None }) is .Some(assets_cur) {
+        if (assets_cur.get_field("macos-arm64") catch { _ => .None }) is .Some(mc) {
+            macos_arm64 = parse_update_asset_cursor(mc)
+        }
+        if (assets_cur.get_field("linux-x86_64") catch { _ => .None }) is .Some(lc) {
+            linux_x86_64 = parse_update_asset_cursor(lc)
+        }
+        if (assets_cur.get_field("windows-x86_64") catch { _ => .None }) is .Some(wc) {
+            windows_x86_64 = parse_update_asset_cursor(wc)
+        }
+    }
+    UpdateManifest {
+        version: version.trim().clone()
+        tag: tag.trim().clone()
+        notes: notes.clone()
+        macos_arm64: macos_arm64
+        linux_x86_64: linux_x86_64
+        windows_x86_64: windows_x86_64
+    }
+}
+
+pub fn select_update_asset(manifest: UpdateManifest, platform_key: str) -> Option<UpdateAsset> {
+    match platform_key.trim().lower() {
+        "macos-arm64" | "darwin-arm64" | "macos" => manifest.macos_arm64
+        "linux-x86_64" | "linux-amd64" | "linux" => manifest.linux_x86_64
+        "windows-x86_64" | "windows-amd64" | "windows" => manifest.windows_x86_64
+        _ => .None
+    }
+}
+
+fn update_hex_nibble(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+pub fn sha256_hex_of_bytes(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let out: Vec<u8> = []
+    for i in 0..32 {
+        let b = digest[i]
+        out.push(update_hex_nibble((b >> 4) & 0x0fu8))
+        out.push(update_hex_nibble(b & 0x0fu8))
+    }
+    std.text.from_utf8(out) catch { _ => "" }
+}
+
+pub fn compute_file_sha256(path: str) -> str needs { std.sys.Fs } fails { UpdateError } {
+    let data = std.sys.Fs.read(path) catch {
+        e => fail UpdateError { message: "读取文件计算 SHA-256 失败: $e" }
+    }
+    sha256_hex_of_bytes(data)
+}
+
+pub fn check_for_update_with_platform(
+    manifest_url: str,
+    current_version: str,
+    platform_key: str,
+) -> UpdateCheckResult needs { UpdateTransport } fails { UpdateError } {
+    let raw = UpdateTransport.fetch_text(manifest_url)?
+    let manifest = parse_update_manifest(raw)?
+    let has_new = is_newer_version(current_version, manifest.version)
+    let asset = select_update_asset(manifest, platform_key)
+    let rel_url = if !manifest.tag.is_empty() {
+        "$RELEASES_PAGE_URL/tag/${manifest.tag}"
+    } else {
+        RELEASES_PAGE_URL
+    }
+    UpdateCheckResult {
+        current_version: current_version.clone()
+        latest_version: manifest.version.clone()
+        has_update: has_new
+        tag: manifest.tag.clone()
+        notes: manifest.notes.clone()
+        release_url: rel_url
+        asset: asset
+    }
+}
+
+pub fn check_for_update() -> UpdateCheckResult needs { UpdateTransport } fails { UpdateError } {
+    check_for_update_with_platform(UPDATE_MANIFEST_URL, APP_VERSION, current_platform_key())?
+}
+
+pub fn download_and_verify_update(
+    asset: UpdateAsset,
+    dest_path: str,
+) -> str needs { UpdateTransport, std.sys.Fs } fails { UpdateError } {
+    UpdateTransport.download_file(asset.url, dest_path)?
+    let actual = compute_file_sha256(dest_path)?
+    let expected = asset.sha256.trim().lower()
+    if actual != expected {
+        std.sys.Fs.remove(dest_path) catch { _ => () }
+        fail UpdateError {
+            message: "更新包 SHA-256 校验失败: 期望 $expected，实际 $actual（已删除损坏文件）"
+        }
+    }
+    dest_path.clone()
+}

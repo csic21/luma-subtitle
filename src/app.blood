@@ -57,6 +57,11 @@ pub struct AppState {
     pub status_banner: str = "就绪 — 原生 Blood 桌面端（零 Tauri / 零 WebView）"
     pub windows_x64_resolved: str = ""
     pub prefer_cuda_release: bool = true
+    pub update_status: str = "当前版本 v2.0.0（点击检查更新）"
+    pub update_notes: str = ""
+    pub update_release_url: str = RELEASES_PAGE_URL
+    pub update_asset: Option<UpdateAsset> = .None
+    pub update_has_new: bool = false
     // Editable fields
     pub manual_media_field: ui.TextField = ui.TextField {}
     pub cue_edit_field: ui.TextField = ui.TextField {}
@@ -95,6 +100,9 @@ pub enum Msg {
     ReloadSettings
     DownloadModelPreset(str)
     ResolveWindowsWhisper
+    CheckForUpdate
+    OpenUpdatePage
+    DownloadLatestUpdate
     ClearLogs
     EditManualMedia(ui.FieldChange)
     EditCueText(ui.FieldChange)
@@ -292,7 +300,7 @@ fn run_translate_for_task(mut state: AppState, idx: u64) needs { HttpTransport, 
     sync_cue_editor(mut state)
 }
 
-pub fn handle_msg(mut state: AppState, move msg: Msg) needs { ui.desktop.Host, std.sys.Process, std.sys.Fs, HttpTransport } {
+pub fn handle_msg(mut state: AppState, move msg: Msg) needs { ui.desktop.Host, std.sys.Process, std.sys.Fs, HttpTransport, UpdateTransport } {
     match move msg {
         Msg.SwitchTab(tab) => {
             state.active_tab = tab
@@ -518,6 +526,60 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { ui.desktop.Host, s
                 push_log(mut state, "[whisper] 已选定: ${asset.tag} (${asset.name})")
             }
         }
+        Msg.CheckForUpdate => {
+            push_log(mut state, "[update] 正在检查 GitHub Release 新版本...")
+            let res_opt: Option<UpdateCheckResult> = try {
+                .Some(check_for_update()?)
+            } catch {
+                e => {
+                    state.update_status = "检查更新失败: ${e.message}"
+                    push_log(mut state, "[error] ${e.message}")
+                    .None
+                }
+            }
+            if res_opt is .Some(res) {
+                state.update_has_new = res.has_update
+                state.update_notes = res.notes.clone()
+                state.update_release_url = res.release_url.clone()
+                state.update_asset = res.asset
+                if res.has_update {
+                    state.update_status = "发现新版本 v${res.latest_version}（当前 v${res.current_version}）"
+                } else {
+                    state.update_status = "已是最新版本 v${res.current_version}（远程 v${res.latest_version}）"
+                }
+                push_log(mut state, "[update] ${state.update_status}")
+            }
+        }
+        Msg.OpenUpdatePage => {
+            let url = state.update_release_url.clone()
+            ui.desktop.open_url(url) catch {
+                e => { push_log(mut state, "[error] 打开下载页失败: $e"); return }
+            }
+            push_log(mut state, "[update] 已在浏览器打开: $url")
+        }
+        Msg.DownloadLatestUpdate => {
+            if state.update_asset is .Some(asset) {
+                let dir = parent_dir(state.settings_path) ?? "."
+                let dest = "$dir/updates/${asset.name}"
+                push_log(mut state, "[update] 正在下载并校验 ${asset.name}...")
+                let ok = try {
+                    let saved = download_and_verify_update(asset, dest)?
+                    state.update_status = "更新包已下载并通过 SHA-256 校验: $saved"
+                    true
+                } catch {
+                    e => {
+                        state.update_status = "下载更新失败: ${e.message}"
+                        push_log(mut state, "[error] ${e.message}")
+                        false
+                    }
+                }
+                if ok {
+                    push_log(mut state, "[update] ${state.update_status}")
+                }
+            } else {
+                push_log(mut state, "[update] 请先点击检查更新以获取当前平台安装包信息")
+            }
+        }
         Msg.ClearLogs => { state.logs = [] }
         Msg.EditManualMedia(ch) => { let _ = state.manual_media_field.apply_change(ch) }
         Msg.EditCueText(ch) => { let _ = state.cue_edit_field.apply_change(ch) }
@@ -578,6 +640,7 @@ pub fn draw_app(state: AppState, mut v: ui.View<Msg>) {
 
         // Status bar
         v.row("statusbar", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.badge(mut v, "ver-badge", "v$APP_VERSION", .Ok, .Dark)
             ui.kit.badge(mut v, "engine-badge", "Blood v0.0.27", .Accent, .Dark)
             v.text("status-text", state.status_banner, muted_style)
         }
@@ -690,6 +753,20 @@ fn draw_settings_tab(state: AppState, mut v: ui.View<Msg>, muted_style: ui.Style
 }
 
 fn draw_models_tab(state: AppState, mut v: ui.View<Msg>, title_style: ui.StyleId, muted_style: ui.StyleId) {
+    ui.kit.card_titled(mut v, "updater-card", "应用更新 (当前 v$APP_VERSION)", "通过系统 curl 读取 GitHub Releases update.json 并校验 SHA-256", .Default, .Dark) { mut v =>
+        v.text("upd-status", state.update_status, title_style)
+        if !state.update_notes.trim().is_empty() {
+            v.text("upd-notes", "更新说明: ${state.update_notes}", muted_style)
+        }
+        v.row("upd-actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "btn-check-upd", "检查更新", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.CheckForUpdate)
+            ui.kit.button(mut v, "btn-open-upd", "打开下载页", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, Msg.OpenUpdatePage)
+            if state.update_asset is .Some(_) {
+                ui.kit.button(mut v, "btn-dl-upd", "下载并校验更新包", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, Msg.DownloadLatestUpdate)
+            }
+        }
+    }
+
     ui.kit.card_titled(mut v, "win-whisper-card", "whisper.cpp Windows x64 Nightly 选包器", "自动跳过无附件的正式版（如 v1.9.4），从近期带 x64 附件的 nightly 发布中挑选", .Default, .Dark) { mut v =>
         ui.kit.switch(mut v, "sw-cuda", "优先选择 CUDA (cuBLAS) Windows x64 包", state.prefer_cuda_release, Msg.TogglePreferCuda, .Dark)
         ui.kit.button(mut v, "btn-resolve-win", "解析最新可用 Windows x64 发布", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.ResolveWindowsWhisper)
@@ -722,7 +799,7 @@ fn draw_logs_tab(state: AppState, mut v: ui.View<Msg>, muted_style: ui.StyleId) 
     }
 }
 
-pub fn run_gui() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, ui.desktop.Host, HttpTransport } {
+pub fn run_gui() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, ui.desktop.Host, HttpTransport, UpdateTransport } {
     let state = init_app_state()
     ui.app.run(
         "Luma Subtitle",

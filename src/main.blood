@@ -1,13 +1,11 @@
 namespace luma_subtitle
 
-pub const APP_VERSION: str = "2.0.0-blood"
-
 fn print_help() needs { std.sys.Stdio } {
-    let text = "Luma Subtitle $APP_VERSION (Blood Native Desktop + CLI)\n\n用法:\n  luma_subtitle                        启动原生桌面 GUI (pkg/ui，零 Tauri / 零 WebView)\n  luma_subtitle --gui                  启动原生桌面 GUI\n  luma_subtitle help | --help          显示帮助\n  luma_subtitle version                显示版本信息\n  luma_subtitle models                 列出 Whisper 模型与 Silero VAD 预设\n  luma_subtitle settings show          显示当前 JSON 配置\n  luma_subtitle settings init          生成默认配置文件\n  luma_subtitle convert <in> <out>     转换字幕格式 (SRT / VTT / Whisper JSON -> SRT / VTT / ASS)\n  luma_subtitle transcribe <media> [out.srt]   提取音频并使用 whisper-cli 本地转写\n  luma_subtitle translate <in.srt> [out.srt]   调用 OpenAI 兼容接口翻译（自动断点续翻）\n  luma_subtitle run <media> [out.srt]          执行完整流程：提取音频 -> 转写 -> 翻译(含续翻)\n"
+    let text = "Luma Subtitle $APP_VERSION (Blood Native Desktop + CLI)\n\n用法:\n  luma_subtitle                        启动原生桌面 GUI (pkg/ui，零 Tauri / 零 WebView)\n  luma_subtitle --gui                  启动原生桌面 GUI\n  luma_subtitle help | --help          显示帮助\n  luma_subtitle version                显示版本信息\n  luma_subtitle models                 列出 Whisper 模型与 Silero VAD 预设\n  luma_subtitle settings show          显示当前 JSON 配置\n  luma_subtitle settings init          生成默认配置文件\n  luma_subtitle convert <in> <out>     转换字幕格式 (SRT / VTT / Whisper JSON -> SRT / VTT / ASS)\n  luma_subtitle transcribe <media> [out.srt]   提取音频并使用 whisper-cli 本地转写\n  luma_subtitle translate <in.srt> [out.srt]   调用 OpenAI 兼容接口翻译（自动断点续翻）\n  luma_subtitle run <media> [out.srt]          执行完整流程：提取音频 -> 转写 -> 翻译(含续翻)\n  luma_subtitle update check                   检查 GitHub Release 新版本 (update.json)\n  luma_subtitle update download <platform> <dest>  下载并校验 SHA-256 更新包\n"
     std.sys.Stdio.write_out(text) catch { _ => () }
 }
 
-fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, HttpTransport } {
+fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, HttpTransport, UpdateTransport } {
     let cmd = args[0]
     match cmd {
         "help" | "-h" | "--help" => {
@@ -170,6 +168,48 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, st
                 1
             }
         }
+        "update" => {
+            let sub = if args.len() > 1 { args[1] } else { "check" }
+            if sub == "check" {
+                let res = check_for_update() catch {
+                    e => { std.sys.Stdio.write_err_bytes("检查更新失败: ${e.message}\n") catch { _ => () }; return 1 }
+                }
+                if res.has_update {
+                    std.sys.Stdio.write_out("发现新版本: v${res.latest_version} (当前 v${res.current_version})\n发布页: ${res.release_url}\n") catch { _ => () }
+                } else {
+                    std.sys.Stdio.write_out("已是最新版本: v${res.current_version} (远程 v${res.latest_version})\n") catch { _ => () }
+                }
+                if !res.notes.trim().is_empty() {
+                    std.sys.Stdio.write_out("更新说明: ${res.notes}\n") catch { _ => () }
+                }
+                if res.asset is .Some(a) {
+                    std.sys.Stdio.write_out("当前平台包 (${current_platform_key()}): ${a.name}\n  URL: ${a.url}\n  SHA256: ${a.sha256}\n") catch { _ => () }
+                }
+                0
+            } else if sub == "download" {
+                if args.len() < 4 {
+                    std.sys.Stdio.write_err_bytes("用法: luma_subtitle update download <macos-arm64|linux-x86_64|windows-x86_64> <dest_path>\n") catch { _ => () }
+                    return 2
+                }
+                let platform = args[2]
+                let dest = args[3]
+                let res = check_for_update_with_platform(UPDATE_MANIFEST_URL, APP_VERSION, platform) catch {
+                    e => { std.sys.Stdio.write_err_bytes("获取更新清单失败: ${e.message}\n") catch { _ => () }; return 1 }
+                }
+                let .Some(asset) = res.asset else {
+                    std.sys.Stdio.write_err_bytes("更新清单中未找到平台 $platform 对应的安装包\n") catch { _ => () }
+                    return 1
+                }
+                let saved = download_and_verify_update(asset, dest) catch {
+                    e => { std.sys.Stdio.write_err_bytes("${e.message}\n") catch { _ => () }; return 1 }
+                }
+                std.sys.Stdio.write_out("更新包已下载并通过 SHA-256 校验: $saved\n") catch { _ => () }
+                0
+            } else {
+                std.sys.Stdio.write_err_bytes("用法: luma_subtitle update check | download <platform> <dest>\n") catch { _ => () }
+                2
+            }
+        }
         _ => {
             std.sys.Stdio.write_err_bytes("未知子命令: $cmd\n") catch { _ => () }
             print_help()
@@ -179,7 +219,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, st
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, CurlTransport, ui.WindowHost, ui.desktop.Host.Live } {
+    provide { std.sys.Host, CurlTransport, CurlUpdateTransport, ui.WindowHost, ui.desktop.Host.Live } {
         let args = std.os.args()
         if args.is_empty() || args[0] == "--gui" {
             run_gui()
