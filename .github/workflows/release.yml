@@ -326,3 +326,6 @@ jobs:
             gh release edit "$TAG" --draft=false --title "Luma Subtitle $TAG (Blood Native Edition)"
           else
             gh release create "$TAG" release-assets/* \
+              --title "Luma Subtitle $TAG (Blood Native Edition)" \
+              --notes "Native Blood v0.0.27 desktop + CLI release (zero Tauri / zero WebView). Includes built-in update.json checker with SHA-256 verification. See CHANGELOG.md for full details."
+          fi
