@@ -365,8 +365,21 @@ jobs:
           & $PY packaging/win/pe_subsystem.py (Join-Path $dir "luma_subtitle.exe") 2
           if ($LASTEXITCODE -ne 0) { throw "installed luma_subtitle.exe is not a GUI subsystem binary" }
           & $PY packaging/win/pe_subsystem.py (Join-Path $dir "luma-nowindow.exe") 2
-          $ver = & (Join-Path $dir "luma_subtitle.exe") version
+          # PowerShell does not wait for or capture output from GUI-subsystem programs.
+          # Use explicit pipes and wait so the installed CLI output is still verified.
+          $cli = New-Object System.Diagnostics.Process
+          $cli.StartInfo.FileName = Join-Path $dir "luma_subtitle.exe"
+          $cli.StartInfo.Arguments = "version"
+          $cli.StartInfo.UseShellExecute = $false
+          $cli.StartInfo.RedirectStandardOutput = $true
+          $cli.StartInfo.RedirectStandardError = $true
+          [void]$cli.Start()
+          $ver = $cli.StandardOutput.ReadToEnd().Trim()
+          $cliErr = $cli.StandardError.ReadToEnd().Trim()
+          $cli.WaitForExit()
           Write-Host "installed version output: $ver"
+          if ($cli.ExitCode -ne 0) { throw "installed luma_subtitle.exe version failed ($($cli.ExitCode)): $cliErr" }
+          $cli.Dispose()
           if (-not "$ver".Contains("luma_subtitle")) { throw "installed luma_subtitle.exe version printed nothing" }
           $lnk = Join-Path ([Environment]::GetFolderPath("Programs")) "Luma Subtitle\Luma Subtitle.lnk"
           if (-not (Test-Path -LiteralPath $lnk)) { throw "Start Menu shortcut missing: $lnk" }
