@@ -1,0 +1,83 @@
+name: Windows Blood Diagnostic
+
+on:
+  push:
+    branches: [fix/windows-blood-build]
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.27"
+
+jobs:
+  win-diag:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dest = Join-Path $env:RUNNER_TEMP "blood"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          $zip = Join-Path $env:RUNNER_TEMP "blood-${{ env.BLOOD_VERSION }}-windows-x86_64.zip"
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v${{ env.BLOOD_VERSION }}/blood-${{ env.BLOOD_VERSION }}-windows-x86_64.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $bin = Get-ChildItem -Path $dest -Recurse -Filter "blood.exe" | Select-Object -First 1
+          Add-Content -Path $env:GITHUB_PATH -Value $bin.Directory.FullName
+
+      - name: Set up MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Run blood check to populate pkg cache and inspect clang -E output
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          $llvm = "C:\Program Files\LLVM\bin"
+          $vsLlvm = "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\Llvm\x64\bin"
+          Write-Host "=== C:\Program Files\LLVM\bin\clang.exe ==="
+          & "$llvm\clang.exe" --version
+          Write-Host "=== VS LLVM clang.exe ==="
+          if (Test-Path "$vsLlvm\clang.exe") { & "$vsLlvm\clang.exe" --version } else { Write-Host "not found" }
+
+          blood --version
+          blood check
+
+          $pkgRoot = Join-Path $env:LOCALAPPDATA "blood\cache\v1\pkgs"
+          $desktopC = Get-ChildItem -Path $pkgRoot -Recurse -Filter "desktop_win.c" | Select-Object -First 1
+          $shellC = Get-ChildItem -Path $pkgRoot -Recurse -Filter "shell_win.c" | Select-Object -First 1
+          Write-Host "desktop_win.c = $($desktopC.FullName)"
+          Write-Host "shell_win.c = $($shellC.FullName)"
+
+          function Scan-Preprocessed($clangExe, $cFile, $label) {
+            Write-Host "=== Scanning $label with $clangExe ==="
+            $incDir = Split-Path (Split-Path $cFile -Parent) -Parent
+            $ppOut = Join-Path $env:RUNNER_TEMP "$label.i"
+            & $clangExe -E -std=c23 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE -DCOBJMACROS -fno-gnu-inline-asm -fno-asm-blocks -fno-autolink -I $incDir $cFile -o $ppOut
+            Write-Host "clang -E exit=$LASTEXITCODE size=$((Get-Item $ppOut -ErrorAction SilentlyContinue).Length)"
+            if (Test-Path $ppOut) {
+              $lastMarker = "(none)"
+              $hits = 0
+              $lineNum = 0
+              foreach ($line in [System.IO.File]::ReadLines($ppOut)) {
+                $lineNum++
+                if ($line.StartsWith("# ")) { $lastMarker = $line; continue }
+                if ($line -match '\b(__asm__|__asm|_asm|asm)\b') {
+                  $hits++
+                  if ($hits -le 15) {
+                    Write-Host "HIT #$hits at L$lineNum (under $lastMarker):"
+                    Write-Host "  $($line.Substring(0, [Math]::Min(220, $line.Length)))"
+                  }
+                }
+              }
+              Write-Host "Total asm keyword hits in $label = $hits"
+            }
+          }
+
+          if ($desktopC) { Scan-Preprocessed "$llvm\clang.exe" $desktopC.FullName "desktop_llvm20" }
+          if ($shellC) { Scan-Preprocessed "$llvm\clang.exe" $shellC.FullName "shell_llvm20" }
+          if ($desktopC -and (Test-Path "$vsLlvm\clang.exe")) { Scan-Preprocessed "$vsLlvm\clang.exe" $desktopC.FullName "desktop_vsllvm" }
