@@ -1,6 +1,6 @@
 namespace luma_subtitle
 
-pub const APP_VERSION: str = "2.0.0"
+pub const APP_VERSION: str = "2.0.1"
 pub const UPDATE_MANIFEST_URL: str = "https://github.com/csic21/luma-subtitle/releases/latest/download/update.json"
 pub const RELEASES_PAGE_URL: str = "https://github.com/csic21/luma-subtitle/releases"
 

@@ -223,7 +223,7 @@ layer MockUpdateTransport: UpdateTransport needs { std.sys.Fs } {
     fn fetch_text(_url: str) -> str fails { UpdateError } {
         let payload = "luma-binary-v2.1.0-payload"
         let good_sha = sha256_hex_of_bytes(std.bytes.of_str(payload).view_of())
-        "{\"version\":\"2.1.0\",\"tag\":\"v2.1.0\",\"notes\":\"Bug fixes and faster Blood startup\",\"assets\":{\"macos-arm64\":{\"name\":\"luma-subtitle-v2.1.0-macos-arm64.tar.gz\",\"url\":\"https://example.invalid/macos.tar.gz\",\"sha256\":\"$good_sha\"},\"linux-x86_64\":{\"name\":\"luma-subtitle-v2.1.0-linux-x86_64.tar.gz\",\"url\":\"https://example.invalid/linux.tar.gz\",\"sha256\":\"$good_sha\"},\"windows-x86_64\":{\"name\":\"luma-subtitle-v2.1.0-windows-x86_64.zip\",\"url\":\"https://example.invalid/win.zip\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}}}"
+        "{\"version\":\"2.1.0\",\"tag\":\"v2.1.0\",\"notes\":\"Bug fixes and faster Blood startup\",\"assets\":{\"macos-arm64\":{\"name\":\"luma-subtitle-v2.1.0-macos-arm64.dmg\",\"url\":\"https://example.invalid/macos.dmg\",\"sha256\":\"$good_sha\"},\"linux-x86_64\":{\"name\":\"luma-subtitle-v2.1.0-linux-x86_64.tar.gz\",\"url\":\"https://example.invalid/linux.tar.gz\",\"sha256\":\"$good_sha\"},\"windows-x86_64\":{\"name\":\"luma-subtitle-v2.1.0-windows-x86_64.zip\",\"url\":\"https://example.invalid/win.zip\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}}}"
     }
 
     fn download_file(_url: str, dest_path: str) fails { UpdateError } {
@@ -249,13 +249,13 @@ test "semver comparison handles v prefix and major minor patch ordering" {
 }
 
 test "update manifest parser and platform asset selection" {
-    let raw = "{\"version\":\"2.0.0\",\"tag\":\"v2.0.0\",\"notes\":\"First Blood release\",\"assets\":{\"macos-arm64\":{\"name\":\"luma-subtitle-v2.0.0-macos-arm64.tar.gz\",\"url\":\"https://example.com/mac.tar.gz\",\"sha256\":\"AABBCC\"},\"linux-x86_64\":{\"name\":\"luma-subtitle-v2.0.0-linux-x86_64.tar.gz\",\"url\":\"https://example.com/linux.tar.gz\",\"sha256\":\"DDEEFF\"},\"windows-x86_64\":{\"name\":\"luma-subtitle-v2.0.0-windows-x86_64.zip\",\"url\":\"https://example.com/win.zip\",\"sha256\":\"112233\"}}}"
+    let raw = "{\"version\":\"2.0.0\",\"tag\":\"v2.0.0\",\"notes\":\"First Blood release\",\"assets\":{\"macos-arm64\":{\"name\":\"luma-subtitle-v2.0.0-macos-arm64.dmg\",\"url\":\"https://example.com/mac.dmg\",\"sha256\":\"AABBCC\"},\"linux-x86_64\":{\"name\":\"luma-subtitle-v2.0.0-linux-x86_64.tar.gz\",\"url\":\"https://example.com/linux.tar.gz\",\"sha256\":\"DDEEFF\"},\"windows-x86_64\":{\"name\":\"luma-subtitle-v2.0.0-windows-x86_64.zip\",\"url\":\"https://example.com/win.zip\",\"sha256\":\"112233\"}}}"
     let m = parse_update_manifest(raw)?
     assert m.version == "2.0.0"
     assert m.tag == "v2.0.0"
     assert m.notes == "First Blood release"
     let .Some(mac) = select_update_asset(m, "macos-arm64") else { assert false; return }
-    assert mac.name == "luma-subtitle-v2.0.0-macos-arm64.tar.gz"
+    assert mac.name == "luma-subtitle-v2.0.0-macos-arm64.dmg"
     assert mac.sha256 == "aabbcc"
     let .Some(lin) = select_update_asset(m, "linux-x86_64") else { assert false; return }
     assert lin.sha256 == "ddeeff"

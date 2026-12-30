@@ -28,7 +28,7 @@ jobs:
             platform: macos-arm64
             blood_asset: blood-0.0.27-macos-arm64.tar.gz
             bin: luma_subtitle
-            archive_ext: tar.gz
+            archive_ext: dmg
             experimental: false
           - os: ubuntu-latest
             platform: linux-x86_64
@@ -92,6 +92,32 @@ jobs:
           if (-not $bin) { throw "blood.exe not found after extracting $zip" }
           Add-Content -Path $env:GITHUB_PATH -Value $bin.Directory.FullName
 
+      - name: Set up MSVC x64 developer environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Diagnose Windows toolchain (clang / INCLUDE / LIB)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $llvm = "C:\Program Files\LLVM\bin"
+          if (Test-Path -LiteralPath (Join-Path $llvm "clang.exe")) {
+            $parts = ($env:PATH -split ';') | Where-Object { $_ -and ($_ -notmatch '(?i)mingw|msys|strawberry') }
+            $env:PATH = (@($llvm) + $parts) -join ';'
+            Add-Content -Path $env:GITHUB_PATH -Value $llvm
+            Write-Host "Prepended $llvm and removed MinGW/MSYS/Strawberry entries from PATH"
+          }
+          Write-Host "INCLUDE=$env:INCLUDE"
+          Write-Host "LIB=$env:LIB"
+          Write-Host "--- where.exe clang ---"
+          where.exe clang
+          Write-Host "--- clang --version ---"
+          clang --version
+          Write-Host "--- PATH entries mentioning mingw/msys/llvm/strawberry ---"
+          ($env:PATH -split ';') | Where-Object { $_ -match '(?i)mingw|msys|llvm|strawberry' }
+
       - name: Check, Test & Build
         shell: bash
         run: |
@@ -99,11 +125,11 @@ jobs:
           blood --version
           blood check
           blood test
-          blood build
+          blood build --release
           "./${{ matrix.bin }}" version
 
-      - name: Package Unix archive
-        if: runner.os != 'Windows'
+      - name: Package Linux archive
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -113,6 +139,62 @@ jobs:
           ARCHIVE="luma-subtitle-${{ steps.meta.outputs.tag }}-${{ matrix.platform }}.tar.gz"
           tar -czf "dist/$ARCHIVE" -C stage .
           ls -lh "dist/$ARCHIVE"
+
+      - name: Package macOS .app bundle and .dmg
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          VERSION="${TAG#v}"
+          APP="Luma Subtitle.app"
+          rm -rf dmg-stage dist
+          mkdir -p "dmg-stage/$APP/Contents/MacOS" "dmg-stage/$APP/Contents/Resources" dist
+          cp "${{ matrix.bin }}" "dmg-stage/$APP/Contents/MacOS/luma_subtitle"
+          chmod +x "dmg-stage/$APP/Contents/MacOS/luma_subtitle"
+          cp packaging/AppIcon.icns "dmg-stage/$APP/Contents/Resources/AppIcon.icns"
+          python3 - "$VERSION" "dmg-stage/$APP/Contents/Info.plist" <<'PY'
+          import plistlib, sys
+          version, out = sys.argv[1], sys.argv[2]
+          info = {
+              "CFBundleName": "Luma Subtitle",
+              "CFBundleDisplayName": "Luma Subtitle",
+              "CFBundleIdentifier": "com.csic21.luma-subtitle",
+              "CFBundleVersion": version,
+              "CFBundleShortVersionString": version,
+              "CFBundleExecutable": "luma_subtitle",
+              "CFBundlePackageType": "APPL",
+              "CFBundleIconFile": "AppIcon",
+              "CFBundleInfoDictionaryVersion": "6.0",
+              "NSHighResolutionCapable": True,
+              "LSMinimumSystemVersion": "13.0",
+              "NSPrincipalClass": "NSApplication",
+          }
+          with open(out, "wb") as f:
+              plistlib.dump(info, f)
+          PY
+          printf 'APPL????' > "dmg-stage/$APP/Contents/PkgInfo"
+          plutil -lint "dmg-stage/$APP/Contents/Info.plist"
+          codesign --force --deep --sign - "dmg-stage/$APP"
+          codesign --verify --deep --strict --verbose=2 "dmg-stage/$APP"
+          ln -s /Applications "dmg-stage/Applications"
+          DMG="dist/luma-subtitle-${TAG}-macos-arm64.dmg"
+          hdiutil create -volname "Luma Subtitle" -srcfolder dmg-stage -ov -format UDZO "$DMG"
+          hdiutil verify "$DMG"
+          MNT="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG"
+          ls -la "$MNT" "$MNT/$APP/Contents" "$MNT/$APP/Contents/MacOS"
+          test -L "$MNT/Applications"
+          test "$(readlink "$MNT/Applications")" = "/Applications"
+          codesign --verify --deep --strict "$MNT/$APP"
+          plutil -p "$MNT/$APP/Contents/Info.plist"
+          "$MNT/$APP/Contents/MacOS/luma_subtitle" version
+          printf '1\n00:00:00,500 --> 00:00:02,000\nHello DMG\n\n' > smoke_in.srt
+          "$MNT/$APP/Contents/MacOS/luma_subtitle" convert smoke_in.srt smoke_out.vtt
+          grep -q "WEBVTT" smoke_out.vtt
+          hdiutil detach "$MNT"
+          if ls dist/*macos*.tar.gz >/dev/null 2>&1; then echo "unexpected macOS tar.gz"; exit 1; fi
+          ls -lh dist
 
       - name: Package Windows archive
         if: runner.os == 'Windows'
@@ -168,7 +250,8 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          test -f "luma-subtitle-${TAG}-macos-arm64.tar.gz"
+          test -f "luma-subtitle-${TAG}-macos-arm64.dmg"
+          if ls luma-subtitle-*-macos-*.tar.gz >/dev/null 2>&1; then echo "macOS .tar.gz must not be published"; exit 1; fi
           test -f "luma-subtitle-${TAG}-linux-x86_64.tar.gz"
           sha256sum luma-subtitle-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -180,7 +263,7 @@ jobs:
           base_url = f"https://github.com/{repo}/releases/download/{tag}"
           assets = {}
           for platform, ext in [
-              ("macos-arm64", "tar.gz"),
+              ("macos-arm64", "dmg"),
               ("linux-x86_64", "tar.gz"),
               ("windows-x86_64", "zip"),
           ]:

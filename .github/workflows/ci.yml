@@ -76,13 +76,39 @@ jobs:
         shell: bash
         run: blood --version
 
+      - name: Set up MSVC x64 developer environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Diagnose Windows toolchain (clang / INCLUDE / LIB)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $llvm = "C:\Program Files\LLVM\bin"
+          if (Test-Path -LiteralPath (Join-Path $llvm "clang.exe")) {
+            $parts = ($env:PATH -split ';') | Where-Object { $_ -and ($_ -notmatch '(?i)mingw|msys|strawberry') }
+            $env:PATH = (@($llvm) + $parts) -join ';'
+            Add-Content -Path $env:GITHUB_PATH -Value $llvm
+            Write-Host "Prepended $llvm and removed MinGW/MSYS/Strawberry entries from PATH"
+          }
+          Write-Host "INCLUDE=$env:INCLUDE"
+          Write-Host "LIB=$env:LIB"
+          Write-Host "--- where.exe clang ---"
+          where.exe clang
+          Write-Host "--- clang --version ---"
+          clang --version
+          Write-Host "--- PATH entries mentioning mingw/msys/llvm/strawberry ---"
+          ($env:PATH -split ';') | Where-Object { $_ -match '(?i)mingw|msys|llvm|strawberry' }
+
       - name: Check, Test & Build
         shell: bash
         run: |
           set -euo pipefail
           blood check
           blood test
-          blood build
+          blood build --release
 
       - name: CLI smoke test (version + convert)
         shell: bash
@@ -95,3 +121,69 @@ jobs:
           grep -q "WEBVTT" smoke_out.vtt
           grep -q "Hello Blood CI" smoke_out.ass
           rm -f smoke_in.srt smoke_out.vtt smoke_out.ass
+
+      - name: Package & verify macOS .app bundle and .dmg
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^[[:space:]]*version: "\(.*\)"/\1/p' package.blood | head -n 1)"
+          test -n "$VERSION"
+          TAG="v${VERSION}"
+          VERSION="${TAG#v}"
+          APP="Luma Subtitle.app"
+          rm -rf dmg-stage dist
+          mkdir -p "dmg-stage/$APP/Contents/MacOS" "dmg-stage/$APP/Contents/Resources" dist
+          cp "${{ matrix.bin }}" "dmg-stage/$APP/Contents/MacOS/luma_subtitle"
+          chmod +x "dmg-stage/$APP/Contents/MacOS/luma_subtitle"
+          cp packaging/AppIcon.icns "dmg-stage/$APP/Contents/Resources/AppIcon.icns"
+          python3 - "$VERSION" "dmg-stage/$APP/Contents/Info.plist" <<'PY'
+          import plistlib, sys
+          version, out = sys.argv[1], sys.argv[2]
+          info = {
+              "CFBundleName": "Luma Subtitle",
+              "CFBundleDisplayName": "Luma Subtitle",
+              "CFBundleIdentifier": "com.csic21.luma-subtitle",
+              "CFBundleVersion": version,
+              "CFBundleShortVersionString": version,
+              "CFBundleExecutable": "luma_subtitle",
+              "CFBundlePackageType": "APPL",
+              "CFBundleIconFile": "AppIcon",
+              "CFBundleInfoDictionaryVersion": "6.0",
+              "NSHighResolutionCapable": True,
+              "LSMinimumSystemVersion": "13.0",
+              "NSPrincipalClass": "NSApplication",
+          }
+          with open(out, "wb") as f:
+              plistlib.dump(info, f)
+          PY
+          printf 'APPL????' > "dmg-stage/$APP/Contents/PkgInfo"
+          plutil -lint "dmg-stage/$APP/Contents/Info.plist"
+          codesign --force --deep --sign - "dmg-stage/$APP"
+          codesign --verify --deep --strict --verbose=2 "dmg-stage/$APP"
+          ln -s /Applications "dmg-stage/Applications"
+          DMG="dist/luma-subtitle-${TAG}-macos-arm64.dmg"
+          hdiutil create -volname "Luma Subtitle" -srcfolder dmg-stage -ov -format UDZO "$DMG"
+          hdiutil verify "$DMG"
+          MNT="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG"
+          ls -la "$MNT" "$MNT/$APP/Contents" "$MNT/$APP/Contents/MacOS"
+          test -L "$MNT/Applications"
+          test "$(readlink "$MNT/Applications")" = "/Applications"
+          codesign --verify --deep --strict "$MNT/$APP"
+          plutil -p "$MNT/$APP/Contents/Info.plist"
+          "$MNT/$APP/Contents/MacOS/luma_subtitle" version
+          printf '1\n00:00:00,500 --> 00:00:02,000\nHello DMG\n\n' > smoke_in.srt
+          "$MNT/$APP/Contents/MacOS/luma_subtitle" convert smoke_in.srt smoke_out.vtt
+          grep -q "WEBVTT" smoke_out.vtt
+          hdiutil detach "$MNT"
+          if ls dist/*macos*.tar.gz >/dev/null 2>&1; then echo "unexpected macOS tar.gz"; exit 1; fi
+          ls -lh dist
+
+      - name: Upload macOS dmg (CI artifact)
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-macos-arm64-dmg
+          path: dist/*.dmg
+          if-no-files-found: error

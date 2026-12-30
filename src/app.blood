@@ -57,7 +57,7 @@ pub struct AppState {
     pub status_banner: str = "就绪 — 原生 Blood 桌面端（零 Tauri / 零 WebView）"
     pub windows_x64_resolved: str = ""
     pub prefer_cuda_release: bool = true
-    pub update_status: str = "当前版本 v2.0.0（点击检查更新）"
+    pub update_status: str = "当前版本 v2.0.1（点击检查更新）"
     pub update_notes: str = ""
     pub update_release_url: str = RELEASES_PAGE_URL
     pub update_asset: Option<UpdateAsset> = .None
@@ -159,7 +159,7 @@ pub fn init_app_state() -> AppState needs { std.sys.Env, std.sys.Fs } {
     let state = AppState {
         settings: loaded
         settings_path: path.clone()
-        logs: ["[init] Luma Subtitle v2.0.0 (Blood Native UI) 已启动，配置路径: $path"]
+        logs: ["[init] Luma Subtitle v2.0.1 (Blood Native UI) 已启动，配置路径: $path"]
     }
     sync_fields_from_settings(mut state)
     state

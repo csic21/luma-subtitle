@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.1 — 2026-12-30
+
+### macOS .app + .dmg packaging
+- macOS (Apple Silicon) releases now ship `luma-subtitle-<tag>-macos-arm64.dmg` containing a native `Luma Subtitle.app` bundle (`Contents/MacOS/luma_subtitle`, `Info.plist` with bundle id `com.csic21.luma-subtitle`, minimum macOS 13.0, `AppIcon.icns`) plus an `Applications` shortcut for drag-and-drop install. The macOS `.tar.gz` archive is no longer produced.
+- The `.app` bundle is ad-hoc signed (`codesign --sign -`); each DMG is verified in CI (`hdiutil verify`, mount, `codesign --verify`, CLI smoke test).
+- `update.json` now points the `macos-arm64` platform at the `.dmg`, so the built-in updater downloads and SHA-256-verifies the disk image.
+
+### Windows CI diagnostics
+- Windows jobs now set up the MSVC x64 developer environment (`ilammy/msvc-dev-cmd`) and print `clang` / `INCLUDE` / `LIB` diagnostics. Windows remains an experimental `continue-on-error` job while the Blood v0.0.27 `__asm__` rejection is investigated.
+
 ## 2.0.0 — 2026-12-30
 
 ### Full Blood v0.0.27 Native Rewrite (Zero Tauri / Zero WebView)
