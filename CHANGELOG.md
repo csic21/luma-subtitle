@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.1.1 — 2026-12-30
+
+### macOS title bar and UI polish
+- macOS: Blood draws the window with a transparent full-size title bar, so the traffic-light buttons sat on top of the sidebar logo. The sidebar and the main pane now reserve a 30 pt title-bar safe area on macOS, so the logo and page header sit below the window controls. Windows and Linux are unchanged.
+- Sidebar narrowed to 180 pt with the 26 px Luma logo and the "Luma" brand mark, matching the original Tauri layout.
+- Active navigation item is now a filled pill with a subtle left accent bar instead of a gold outline.
+- Task summary cards show the label and a larger 24 pt bold number on one row with balanced padding, in both light and dark themes.
+
+### One-click download, install and relaunch
+- "下载并安装更新（自动重启）" / "Download & Install Update" and `luma_subtitle update install` now check `update.json`, download the platform package, verify its SHA-256 (aborting on mismatch), then start a detached helper and quit: macOS mounts the verified `.dmg`, stages and swaps `Luma Subtitle.app`, detaches and reopens it; Windows expands the verified `.zip` and replaces `luma_subtitle.exe` and `tinyasr-cli.exe`; Linux extracts the verified `.tar.gz` and replaces the binaries. Each helper relaunches the app and removes itself.
+- If the macOS app runs from a read-only disk image (`/Volumes/...`) or another non-writable location, the updater keeps the verified download, opens the `.dmg`, and asks the user to drag `Luma Subtitle.app` into `/Applications` first.
+- The update card shows step-by-step status and keeps "打开发布页" as a manual fallback.
+
 ## 2.1.0 — 2026-12-30
 
 ### Windows x86_64 first-class support

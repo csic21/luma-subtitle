@@ -396,28 +396,48 @@ pub fn luma_nav_item<Msg>(
     pal: LumaPalette,
     move msg: Msg,
 ) {
-    let st = if active {
+    // Original Tauri .nav-item: filled pill + subtle 2px left accent bar, no outlined border.
+    let row_st = if active {
+        v.style(ui.Style {
+            bg: .Some(pal.accent_bg)
+            radius: 6.0
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(pal.sidebar_bg)
+            radius: 6.0
+        })
+    }
+    let bar_st = if active {
+        v.style(ui.Style { bg: .Some(pal.primary), radius: 1.0 })
+    } else {
+        v.style(ui.Style { bg: .Some(pal.sidebar_bg) })
+    }
+    let btn_st = if active {
         v.style(ui.Style {
             bg: .Some(pal.accent_bg)
             hover_bg: .Some(pal.accent_bg)
-            border: .Some(pal.primary)
-            border_w: 1.0
             radius: 6.0
             color: .Some(pal.accent_ink)
-            font: ui.Font { size_pt: 13.0 }
-            pad: ui.Insets.xy(10.0, 8.0)
+            font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD }
+            text_align: .Some(.Left)
+            pad: ui.Insets.xy(8.0, 8.0)
         })
     } else {
         v.style(ui.Style {
             bg: .Some(pal.sidebar_bg)
             hover_bg: .Some(pal.secondary_bg)
             radius: 6.0
-            color: .Some(pal.secondary_fg)
+            color: .Some(pal.muted)
             font: ui.Font { size_pt: 13.0 }
-            pad: ui.Insets.xy(10.0, 8.0)
+            text_align: .Some(.Left)
+            pad: ui.Insets.xy(8.0, 8.0)
         })
     }
-    v.button_box(key, label, .Fill, .Hug, st, move msg)
+    v.row(key, ui.Box { w: .Fill, gap: 0.0, align: .Center, style: row_st }) { mut v =>
+        v.col("$key-bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: bar_st }) { mut v => }
+        v.button_box("$key-btn", label, .Fill, .Hug, btn_st, move msg)
+    }
 }
 
 pub fn luma_badge<Msg>(
@@ -460,9 +480,9 @@ pub fn luma_metric_card<Msg>(
     })
     let val_st = v.style(ui.Style {
         color: .Some(value_color)
-        font: ui.Font { size_pt: 22.0 }
+        font: ui.Font { size_pt: 24.0, face: ui.FACE_BOLD }
     })
-    v.col(key, ui.Box { w: .Fill, gap: 4.0, style: card_st }.with_pad_all(12.0)) { mut v =>
+    v.row(key, ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween, style: card_st }.with_pad_xy(14.0, 12.0)) { mut v =>
         v.text("$key-lbl", label, lbl_st)
         v.text("$key-val", value_str, val_st)
     }

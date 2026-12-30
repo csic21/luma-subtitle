@@ -60,7 +60,7 @@ pub fn apply_cli_asr_overrides(base: Settings, parsed: CliTranscribeArgs) -> Set
 }
 
 fn print_help() needs { std.sys.Stdio } {
-    let text = "Luma Subtitle $APP_VERSION (Blood Native Desktop + CLI)\n\n用法:\n  luma_subtitle                        启动原生桌面 GUI (pkg/ui，零 Tauri / 零 WebView)\n  luma_subtitle --gui                  启动原生桌面 GUI\n  luma_subtitle help | --help          显示帮助\n  luma_subtitle version                显示版本信息\n  luma_subtitle models                 列出 Whisper 与 TinyASR (Telegram) 离线模型预设\n  luma_subtitle models download-tinyasr <pack|lang> [dir]  下载并校验 Telegram TinyASR 模型包\n  luma_subtitle settings show          显示当前 JSON 配置\n  luma_subtitle settings init          生成默认配置文件\n  luma_subtitle convert <in> <out>     转换字幕格式 (SRT / VTT / Whisper或TinyASR JSON -> SRT / VTT / ASS)\n  luma_subtitle transcribe [--engine whisper|tinyasr] [--language <lang>] <media> [out.srt]\n                                       提取音频并使用本地引擎转写\n  luma_subtitle translate <in.srt> [out.srt]   调用 OpenAI 兼容接口翻译（自动断点续翻）\n  luma_subtitle run|pipeline [--engine whisper|tinyasr] [--language <lang>] <media> [out.srt]\n                                       执行完整流程：提取音频 -> 转写 -> 翻译(含续翻)\n  luma_subtitle update check                   检查 GitHub Release 新版本 (update.json)\n  luma_subtitle update download <platform> <dest>  下载并校验 SHA-256 更新包\n"
+    let text = "Luma Subtitle $APP_VERSION (Blood Native Desktop + CLI)\n\n用法:\n  luma_subtitle                        启动原生桌面 GUI (pkg/ui，零 Tauri / 零 WebView)\n  luma_subtitle --gui                  启动原生桌面 GUI\n  luma_subtitle help | --help          显示帮助\n  luma_subtitle version                显示版本信息\n  luma_subtitle models                 列出 Whisper 与 TinyASR (Telegram) 离线模型预设\n  luma_subtitle models download-tinyasr <pack|lang> [dir]  下载并校验 Telegram TinyASR 模型包\n  luma_subtitle settings show          显示当前 JSON 配置\n  luma_subtitle settings init          生成默认配置文件\n  luma_subtitle convert <in> <out>     转换字幕格式 (SRT / VTT / Whisper或TinyASR JSON -> SRT / VTT / ASS)\n  luma_subtitle transcribe [--engine whisper|tinyasr] [--language <lang>] <media> [out.srt]\n                                       提取音频并使用本地引擎转写\n  luma_subtitle translate <in.srt> [out.srt]   调用 OpenAI 兼容接口翻译（自动断点续翻）\n  luma_subtitle run|pipeline [--engine whisper|tinyasr] [--language <lang>] <media> [out.srt]\n                                       执行完整流程：提取音频 -> 转写 -> 翻译(含续翻)\n  luma_subtitle update check                   检查 GitHub Release 新版本 (update.json)\n  luma_subtitle update download <platform> <dest>  下载并校验 SHA-256 更新包\n  luma_subtitle update install                 下载、校验 SHA-256、自动安装并重启到新版本\n"
     std.sys.Stdio.write_out(text) catch { _ => () }
 }
 
@@ -296,8 +296,20 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, st
                 }
                 std.sys.Stdio.write_out("更新包已下载并通过 SHA-256 校验: $saved\n") catch { _ => () }
                 0
+            } else if sub == "install" {
+                std.sys.Stdio.write_out("正在检查新版本、下载并校验 SHA-256...\n") catch { _ => () }
+                let outcome = download_install_and_relaunch(default_updates_dir())
+                std.sys.Stdio.write_out("${outcome.message}\n") catch { _ => () }
+                if outcome.should_exit {
+                    std.sys.Stdio.write_out("校验通过，正在安装并重启...\n") catch { _ => () }
+                    0
+                } else if outcome.message.starts_with("已是最新版本") {
+                    0
+                } else {
+                    1
+                }
             } else {
-                std.sys.Stdio.write_err_bytes("用法: luma_subtitle update check | download <platform> <dest>\n") catch { _ => () }
+                std.sys.Stdio.write_err_bytes("用法: luma_subtitle update check | download <platform> <dest> | install\n") catch { _ => () }
                 2
             }
         }

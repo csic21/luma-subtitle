@@ -76,7 +76,7 @@ pub struct AppState {
     pub status_banner: str = "就绪 — Luma Subtitle 原生工作台"
     pub windows_x64_resolved: str = ""
     pub prefer_cuda_release: bool = true
-    pub update_status: str = "当前版本 v2.1.0（点击检查更新）"
+    pub update_status: str = "当前版本 v2.1.1（点击检查更新）"
     pub update_notes: str = ""
     pub update_release_url: str = RELEASES_PAGE_URL
     pub update_asset: Option<UpdateAsset> = .None
@@ -158,6 +158,7 @@ pub enum Msg {
     CheckForUpdate
     OpenUpdatePage
     DownloadLatestUpdate
+    InstallLatestUpdate
     ClearLogs
     EditManualMedia(ui.FieldChange)
     EditCueFilter(ui.FieldChange)
@@ -983,25 +984,16 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             }
             push_log(mut state, "[update] 已在浏览器打开: $url")
         }
-        Msg.DownloadLatestUpdate => {
-            if state.update_asset is .Some(asset) {
-                let dir = parent_dir(state.settings_path) ?? "."
-                let dest = "$dir/updates/${asset.name}"
-                push_log(mut state, "[update] 正在下载并校验 ${asset.name}...")
-                let ok = try {
-                    let saved = download_and_verify_update(asset, dest)?
-                    state.update_status = "更新包已下载并通过 SHA-256 校验: $saved"
-                    true
-                } catch {
-                    e => {
-                        state.update_status = "下载更新失败: ${e.message}"
-                        push_log(mut state, "[error] ${e.message}")
-                        false
-                    }
-                }
-                if ok { push_log(mut state, "[update] ${state.update_status}") }
-            } else {
-                push_log(mut state, "[update] 请先点击检查更新以获取当前平台安装包信息")
+        Msg.DownloadLatestUpdate | Msg.InstallLatestUpdate => {
+            state.update_status = "正在检查新版本..."
+            push_log(mut state, "[update] 正在检查、下载并校验 SHA-256，然后安装并重启...")
+            let dir = parent_dir(state.settings_path) ?? "."
+            let outcome = download_install_and_relaunch("$dir/updates")
+            state.update_status = outcome.message.clone()
+            push_log(mut state, "[update] ${outcome.message}")
+            if outcome.should_exit {
+                state.update_status = "校验通过，正在安装并重启..."
+                std.sys.Process.exit(0)
             }
         }
         Msg.ClearLogs => { state.logs = [] }
@@ -1083,13 +1075,15 @@ pub fn draw_app(state: AppState, mut v: ui.View<Msg>) {
 
     v.row("shell", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root_st }) { mut v =>
         // Left Sidebar matching original Tauri AppLayout
-        v.col("sidebar", ui.Box { w: .Fixed { pt: 216.0 }, h: .Fill, gap: 12.0, justify: .SpaceBetween, style: sidebar_st }.with_pad_all(14.0)) { mut v =>
-            v.col("sidebar-top", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+        let mac_inset = if std.os.target() is .MacOs { 30.0 } else { 0.0 }
+        let sidebar_pad = ui.Insets { left: 10.0, top: 12.0 + mac_inset, right: 10.0, bottom: 12.0 }
+        v.col("sidebar", ui.Box { w: .Fixed { pt: 180.0 }, h: .Fill, gap: 12.0, justify: .SpaceBetween, style: sidebar_st }.with_pad(sidebar_pad)) { mut v =>
+            v.col("sidebar-top", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
                 // Brand header with original vector Luma Logo Mark
-                v.row("brand-row", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
-                    draw_luma_logo_mark(mut v, "brand-logo", 34.0)
+                v.row("brand-row", ui.Box { w: .Fill, gap: 9.0, align: .Center }.with_pad_xy(4.0, 2.0)) { mut v =>
+                    draw_luma_logo_mark(mut v, "brand-logo", 26.0)
                     v.col("brand-text", ui.Box { gap: 1.0 }) { mut v =>
-                        v.text("brand-name", "Luma Subtitle", brand_title_st)
+                        v.text("brand-name", "Luma", brand_title_st)
                         v.text("brand-tag", tr(loc, "字幕转写与翻译工作台", "Subtitle Workbench"), brand_sub_st)
                     }
                 }
@@ -1107,7 +1101,7 @@ pub fn draw_app(state: AppState, mut v: ui.View<Msg>) {
             }
 
             // Sidebar footer: Theme switcher + Locale switcher + version badge
-            v.col("sidebar-footer", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            v.col("sidebar-footer", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
                 v.text("theme-lbl", tr(loc, "外观主题", "Appearance"), brand_sub_st)
                 v.row("theme-row", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
                     luma_btn_pill(mut v, "th-light", tr(loc, "浅色", "Light"), !pal.is_dark, pal, Msg.SetUiTheme("light"))
@@ -1127,7 +1121,7 @@ pub fn draw_app(state: AppState, mut v: ui.View<Msg>) {
         }
 
         // Main workbench content area
-        v.col("main-pane", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }.with_pad_all(16.0)) { mut v =>
+        v.col("main-pane", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }.with_pad(ui.Insets { left: 18.0, top: 16.0 + mac_inset, right: 18.0, bottom: 12.0 })) { mut v =>
             v.scroll("body", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
                 match state.active_tab {
                     0 => draw_tasks_tab(state, mut v, pal, loc)
@@ -1568,7 +1562,7 @@ fn draw_models_tab(state: AppState, mut v: ui.View<Msg>, pal: LumaPalette, loc: 
         mut v,
         "update-card",
         tr(loc, "应用更新（v$APP_VERSION）", "App Updates (v$APP_VERSION)"),
-        tr(loc, "从 GitHub Releases 读取 update.json，并在下载后自动校验 SHA-256", "Fetches update.json from GitHub Releases and verifies SHA-256"),
+        tr(loc, "检查新版本后可一键下载、校验 SHA-256、自动安装并重启", "Check, then download, verify SHA-256, install and relaunch in one click"),
         pal,
     ) { mut v =>
         v.text("update-status", state.update_status, text_st)
@@ -1577,10 +1571,10 @@ fn draw_models_tab(state: AppState, mut v: ui.View<Msg>, pal: LumaPalette, loc: 
         }
         v.row("update-actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             luma_btn_primary(mut v, "btn-check-update", tr(loc, "检查新版本", "Check for Updates"), pal, Msg.CheckForUpdate)
-            if state.update_asset is .Some(_) {
-                luma_btn_secondary(mut v, "btn-dl-update", tr(loc, "下载并校验安装包", "Download & Verify"), pal, Msg.DownloadLatestUpdate)
+            if state.update_has_new {
+                luma_btn_primary(mut v, "btn-install-update", tr(loc, "下载并安装更新（自动重启）", "Download & Install Update"), pal, Msg.InstallLatestUpdate)
             }
-            luma_btn_pill(mut v, "btn-open-release", tr(loc, "打开 Releases 页面", "Open Releases"), false, pal, Msg.OpenUpdatePage)
+            luma_btn_secondary(mut v, "btn-open-release", tr(loc, "打开发布页", "Open Release Page"), pal, Msg.OpenUpdatePage)
         }
     }
 

@@ -1,6 +1,6 @@
 namespace luma_subtitle
 
-pub const APP_VERSION: str = "2.1.0"
+pub const APP_VERSION: str = "2.1.1"
 pub const UPDATE_MANIFEST_URL: str = "https://github.com/csic21/luma-subtitle/releases/latest/download/update.json"
 pub const RELEASES_PAGE_URL: str = "https://github.com/csic21/luma-subtitle/releases"
 
@@ -300,4 +300,457 @@ pub fn download_and_verify_update(
         }
     }
     dest_path.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Self-update: verified download -> platform installer helper -> relaunch
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+pub struct InstallPlan {
+    /// "macos-app" | "macos-bin" | "windows" | "linux"
+    pub kind: str
+    /// Bundle path (.app), standalone binary path (macos-bin), or install directory.
+    pub target: str
+    /// Executable to relaunch after replacement.
+    pub relaunch: str
+    pub read_only: bool
+    pub reason: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct InstallOutcome {
+    /// true when the helper was launched and the caller should exit now.
+    pub should_exit: bool
+    pub message: str
+    pub downloaded_path: str
+}
+
+pub fn posix_shell_quote(s: str) -> str {
+    "'${s.replace("'", "'\\''")}'"
+}
+
+pub fn powershell_quote(s: str) -> str {
+    "'${s.replace("'", "''")}'"
+}
+
+/// "/Applications/Luma Subtitle.app/Contents/MacOS/luma_subtitle" -> "/Applications/Luma Subtitle.app"
+pub fn macos_app_bundle_from_exe(exe_path: str) -> Option<str> {
+    let p = exe_path.trim().replace("\\", "/")
+    let marker = ".app/contents/macos/"
+    let idx = p.lower().find(marker) catch { _ => return .None }
+    let rest = p[(idx + marker.len())..]
+    if rest.is_empty() || rest.contains("/") {
+        return .None
+    }
+    .Some(p[0..(idx + 4)].clone())
+}
+
+/// Running from a mounted disk image (`/Volumes/...`) or a Gatekeeper App Translocation copy.
+pub fn is_macos_readonly_location(path: str) -> bool {
+    let p = path.replace("\\", "/")
+    p.starts_with("/Volumes/") || p.contains("/AppTranslocation/")
+}
+
+fn install_dir_writable(dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let probe = "${strip_trailing_slashes(dir)}/.luma-update-write-${std.sys.Process.pid()}"
+    let ok = try {
+        std.sys.Fs.write_atomic(probe, std.bytes.of_str("probe").view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    if ok {
+        std.sys.Fs.remove(probe) catch { _ => () }
+    }
+    ok
+}
+
+/// Decide what the updater replaces, from the running executable path.
+pub fn plan_install_target(exe_path: str, platform_key: str) -> InstallPlan needs { std.sys.Fs, std.sys.Process } {
+    if platform_key == "macos-arm64" {
+        if macos_app_bundle_from_exe(exe_path) is .Some(bundle) {
+            let parent = parent_dir(bundle) ?? "/"
+            let ro_loc = is_macos_readonly_location(bundle)
+            let ro = ro_loc || !install_dir_writable(parent)
+            let reason = if ro_loc {
+                "当前是直接从磁盘映像或只读位置运行的（$bundle）"
+            } else if ro {
+                "「$parent」目录不可写"
+            } else {
+                ""
+            }
+            return InstallPlan { kind: "macos-app", target: bundle, relaunch: exe_path.clone(), read_only: ro, reason }
+        }
+        // Standalone binary (CLI build): update the installed bundle when present.
+        let installed = "/Applications/Luma Subtitle.app"
+        if std.sys.Fs.exists(installed) catch { _ => false } {
+            let ro = !install_dir_writable("/Applications")
+            return InstallPlan {
+                kind: "macos-app"
+                target: installed
+                relaunch: "$installed/Contents/MacOS/luma_subtitle"
+                read_only: ro
+                reason: if ro { "「/Applications」目录不可写" } else { "" }
+            }
+        }
+        let dir = parent_dir(exe_path) ?? "."
+        let ro = is_macos_readonly_location(exe_path) || !install_dir_writable(dir)
+        return InstallPlan {
+            kind: "macos-bin"
+            target: exe_path.clone()
+            relaunch: exe_path.clone()
+            read_only: ro
+            reason: if ro { "当前程序所在目录不可写（$dir）" } else { "" }
+        }
+    }
+    let dir = parent_dir(exe_path) ?? "."
+    let ro = !install_dir_writable(dir)
+    let kind = if platform_key == "windows-x86_64" { "windows" } else { "linux" }
+    InstallPlan {
+        kind
+        target: dir
+        relaunch: exe_path.clone()
+        read_only: ro
+        reason: if ro { "当前程序所在目录不可写（$dir）" } else { "" }
+    }
+}
+
+fn join_script_lines(lines: [str], sep: str) -> str {
+    let parts: Vec<str> = []
+    for i in 0..lines.len() {
+        parts.push(lines[i].clone())
+    }
+    "${std.text.join(parts, sep)}$sep"
+}
+
+fn posix_wait_lines(pid: u32) -> Vec<str> {
+    [
+        "i=0",
+        "while kill -0 $pid 2>/dev/null; do",
+        "  i=$$((i+1))",
+        "  if [ \"$$i\" -gt 120 ]; then",
+        "    echo \"luma update: timed out waiting for pid $pid\"",
+        "    exit 1",
+        "  fi",
+        "  sleep 0.5",
+        "done",
+    ]
+}
+
+pub fn macos_updater_script(pid: u32, dmg: str, plan: InstallPlan, script_path: str) -> str {
+    let lines: Vec<str> = [
+        "#!/bin/sh",
+        "# Luma Subtitle self-updater (macOS). Generated; safe to delete.",
+        "DMG=${posix_shell_quote(dmg)}",
+        "TARGET=${posix_shell_quote(plan.target)}",
+        "BIN=${posix_shell_quote(plan.relaunch)}",
+        "MNT=${posix_shell_quote("/tmp/luma-update-mnt-$pid")}",
+        "STAGE=\"$${TARGET}.update-stage\"",
+        "LOG=\"/tmp/luma-update-$pid.log\"",
+        "exec >>\"$$LOG\" 2>&1",
+    ]
+    let wait = posix_wait_lines(pid)
+    for i in 0..wait.len() {
+        lines.push(wait[i].clone())
+    }
+    if plan.kind == "macos-bin" {
+        let body: [str; 16] = [
+            "mkdir -p \"$$MNT\"",
+            "if hdiutil attach -nobrowse -quiet -mountpoint \"$$MNT\" \"$$DMG\"; then",
+            "  SRC=\"$$MNT/Luma Subtitle.app/Contents/MacOS\"",
+            "  if [ -f \"$$SRC/luma_subtitle\" ]; then",
+            "    cp \"$$SRC/luma_subtitle\" \"$$STAGE\" && chmod +x \"$$STAGE\" && mv -f \"$$STAGE\" \"$$BIN\"",
+            "    if [ -f \"$$SRC/tinyasr-cli\" ]; then cp \"$$SRC/tinyasr-cli\" \"$$(dirname \"$$BIN\")/tinyasr-cli\" && chmod +x \"$$(dirname \"$$BIN\")/tinyasr-cli\"; fi",
+            "  fi",
+            "  hdiutil detach \"$$MNT\" -quiet || hdiutil detach -force \"$$MNT\" -quiet",
+            "fi",
+            "rmdir \"$$MNT\" 2>/dev/null || true",
+            "nohup \"$$BIN\" >/dev/null 2>&1 &",
+            "rm -f ${posix_shell_quote(script_path)}",
+            "exit 0",
+            "",
+            "",
+            "",
+        ]
+        for i in 0..13 {
+            lines.push(body[i].clone())
+        }
+        return join_script_lines(lines, "\n")
+    }
+    let body: [str; 34] = [
+        "relaunch() {",
+        "  if [ -d \"$$TARGET\" ]; then open -n \"$$TARGET\" || open \"$$TARGET\"; fi",
+        "}",
+        "mkdir -p \"$$MNT\"",
+        "if ! hdiutil attach -nobrowse -quiet -mountpoint \"$$MNT\" \"$$DMG\"; then",
+        "  echo \"mount failed\"",
+        "  relaunch",
+        "  exit 1",
+        "fi",
+        "SRC=\"$$MNT/Luma Subtitle.app\"",
+        "if [ ! -d \"$$SRC\" ]; then",
+        "  echo \"Luma Subtitle.app not found in dmg\"",
+        "  hdiutil detach \"$$MNT\" -quiet || hdiutil detach -force \"$$MNT\" -quiet",
+        "  relaunch",
+        "  exit 1",
+        "fi",
+        "rm -rf \"$$STAGE\"",
+        "if ! ditto \"$$SRC\" \"$$STAGE\"; then",
+        "  echo \"copy failed\"",
+        "  rm -rf \"$$STAGE\"",
+        "  hdiutil detach \"$$MNT\" -quiet || hdiutil detach -force \"$$MNT\" -quiet",
+        "  relaunch",
+        "  exit 1",
+        "fi",
+        "xattr -dr com.apple.quarantine \"$$STAGE\" 2>/dev/null || true",
+        "rm -rf \"$$TARGET.old\"",
+        "if [ -e \"$$TARGET\" ]; then mv \"$$TARGET\" \"$$TARGET.old\"; fi",
+        "if mv \"$$STAGE\" \"$$TARGET\"; then",
+        "  rm -rf \"$$TARGET.old\"",
+        "else",
+        "  echo \"swap failed, restoring previous version\"",
+        "  rm -rf \"$$TARGET\"",
+        "  if [ -e \"$$TARGET.old\" ]; then mv \"$$TARGET.old\" \"$$TARGET\"; fi",
+        "fi",
+    ]
+    for i in 0..body.len() {
+        lines.push(body[i].clone())
+    }
+    let tail: [str; 6] = [
+        "hdiutil detach \"$$MNT\" -quiet || hdiutil detach -force \"$$MNT\" -quiet",
+        "rmdir \"$$MNT\" 2>/dev/null || true",
+        "relaunch",
+        "rm -f ${posix_shell_quote(script_path)}",
+        "exit 0",
+        "",
+    ]
+    for i in 0..5 {
+        lines.push(tail[i].clone())
+    }
+    join_script_lines(lines, "\n")
+}
+
+pub fn linux_updater_script(pid: u32, archive: str, plan: InstallPlan, script_path: str) -> str {
+    let lines: Vec<str> = [
+        "#!/bin/sh",
+        "# Luma Subtitle self-updater (Linux). Generated; safe to delete.",
+        "ARCHIVE=${posix_shell_quote(archive)}",
+        "DIR=${posix_shell_quote(plan.target)}",
+        "EXE=${posix_shell_quote(plan.relaunch)}",
+        "STAGE=\"$$DIR/.luma-update-stage-$pid\"",
+        "LOG=\"/tmp/luma-update-$pid.log\"",
+        "exec >>\"$$LOG\" 2>&1",
+    ]
+    let wait = posix_wait_lines(pid)
+    for i in 0..wait.len() {
+        lines.push(wait[i].clone())
+    }
+    let body: [str; 22] = [
+        "relaunch() {",
+        "  cd \"$$DIR\" 2>/dev/null || true",
+        "  nohup \"$$EXE\" >/dev/null 2>&1 &",
+        "}",
+        "rm -rf \"$$STAGE\"",
+        "mkdir -p \"$$STAGE\"",
+        "if ! tar -xzf \"$$ARCHIVE\" -C \"$$STAGE\"; then",
+        "  echo \"extract failed\"",
+        "  rm -rf \"$$STAGE\"",
+        "  relaunch",
+        "  exit 1",
+        "fi",
+        "SRC=\"$$STAGE\"",
+        "if [ ! -f \"$$SRC/luma_subtitle\" ]; then",
+        "  FOUND=$$(find \"$$STAGE\" -maxdepth 3 -type f -name luma_subtitle | head -n 1)",
+        "  if [ -n \"$$FOUND\" ]; then SRC=$$(dirname \"$$FOUND\"); fi",
+        "fi",
+        "if [ -f \"$$SRC/luma_subtitle\" ]; then",
+        "  cp \"$$SRC/luma_subtitle\" \"$$DIR/.luma_subtitle.new\" && chmod +x \"$$DIR/.luma_subtitle.new\" && mv -f \"$$DIR/.luma_subtitle.new\" \"$$EXE\"",
+        "  if [ -f \"$$SRC/tinyasr-cli\" ]; then cp \"$$SRC/tinyasr-cli\" \"$$DIR/.tinyasr-cli.new\" && chmod +x \"$$DIR/.tinyasr-cli.new\" && mv -f \"$$DIR/.tinyasr-cli.new\" \"$$DIR/tinyasr-cli\"; fi",
+        "else",
+        "  echo \"luma_subtitle not found in archive\"",
+    ]
+    for i in 0..body.len() {
+        lines.push(body[i].clone())
+    }
+    lines.push("fi")
+    lines.push("rm -rf \"$$DIR/.luma-update-stage-$pid\"")
+    lines.push("relaunch")
+    lines.push("rm -f ${posix_shell_quote(script_path)}")
+    lines.push("exit 0")
+    join_script_lines(lines, "\n")
+}
+
+pub fn windows_updater_script(pid: u32, zip: str, plan: InstallPlan, script_path: str) -> str {
+    let lines: [str; 31] = [
+        "$$ErrorActionPreference = 'Continue'",
+        "# Luma Subtitle self-updater (Windows). Generated; safe to delete.",
+        "$$Zip = ${powershell_quote(zip)}",
+        "$$Dir = ${powershell_quote(plan.target)}",
+        "$$Exe = ${powershell_quote(plan.relaunch)}",
+        "$$Stage = Join-Path $$Dir '.luma-update-stage-$pid'",
+        "try { Wait-Process -Id $pid -Timeout 60 -ErrorAction SilentlyContinue } catch {}",
+        "Start-Sleep -Milliseconds 500",
+        "function Relaunch { if (Test-Path -LiteralPath $$Exe) { Start-Process -FilePath $$Exe -WorkingDirectory $$Dir } }",
+        "try {",
+        "  if (Test-Path -LiteralPath $$Stage) { Remove-Item -LiteralPath $$Stage -Recurse -Force }",
+        "  Expand-Archive -LiteralPath $$Zip -DestinationPath $$Stage -Force",
+        "  $$Src = $$Stage",
+        "  if (-not (Test-Path -LiteralPath (Join-Path $$Src 'luma_subtitle.exe'))) {",
+        "    $$found = Get-ChildItem -LiteralPath $$Stage -Recurse -Filter 'luma_subtitle.exe' | Select-Object -First 1",
+        "    if ($$found) { $$Src = $$found.Directory.FullName }",
+        "  }",
+        "  if (Test-Path -LiteralPath (Join-Path $$Src 'luma_subtitle.exe')) {",
+        "    $$dst = Join-Path $$Dir 'luma_subtitle.exe'",
+        "    if (Test-Path -LiteralPath $$dst) { Move-Item -LiteralPath $$dst -Destination \"$$dst.old\" -Force }",
+        "    Copy-Item -LiteralPath (Join-Path $$Src 'luma_subtitle.exe') -Destination $$dst -Force",
+        "    Remove-Item -LiteralPath \"$$dst.old\" -Force -ErrorAction SilentlyContinue",
+        "    if (Test-Path -LiteralPath (Join-Path $$Src 'tinyasr-cli.exe')) {",
+        "      Copy-Item -LiteralPath (Join-Path $$Src 'tinyasr-cli.exe') -Destination (Join-Path $$Dir 'tinyasr-cli.exe') -Force",
+        "    }",
+        "  }",
+        "} catch { }",
+        "if (Test-Path -LiteralPath $$Stage) { Remove-Item -LiteralPath $$Stage -Recurse -Force -ErrorAction SilentlyContinue }",
+        "Relaunch",
+        "Remove-Item -LiteralPath ${powershell_quote(script_path)} -Force -ErrorAction SilentlyContinue",
+        "",
+    ]
+    let v: Vec<str> = []
+    for i in 0..30 {
+        v.push(lines[i].clone())
+    }
+    join_script_lines(v, "\r\n")
+}
+
+fn update_temp_root() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        if std.sys.Env.var_non_empty("TEMP") is .Some(t) { return strip_trailing_slashes(t) }
+        if std.sys.Env.var_non_empty("TMP") is .Some(t) { return strip_trailing_slashes(t) }
+        return "."
+    }
+    "/tmp"
+}
+
+fn launch_detached(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone()
+        args: args.clone()
+        cwd: ""
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 0
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: false
+        detached: true
+    }) catch { _ => return false }
+    match (move child).detach() {
+        .Ok(_) => true
+        .Err(std.sys.IoDetachError { child: c, error: _ }) => {
+            (move c).abort()
+            false
+        }
+    }
+}
+
+fn open_downloaded_with_os(path: str) needs { std.sys.Process } {
+    if std.os.target() is .MacOs {
+        let _ = launch_detached("open", [path.clone()])
+    } else if std.os.target() is .Windows {
+        let _ = launch_detached("explorer.exe", [path.clone()])
+    } else {
+        let _ = launch_detached("xdg-open", [path.clone()])
+    }
+}
+
+fn safe_asset_name(name: str) -> bool {
+    !name.is_empty() && !name.contains("/") && !name.contains("\\") && !name.contains("..")
+}
+
+/// Full flow: check -> download -> SHA-256 verify -> plan -> write helper -> launch helper.
+/// The caller must exit the app when `should_exit` is true so the helper can replace files.
+pub fn download_install_and_relaunch(updates_dir: str) -> InstallOutcome needs { UpdateTransport, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let res = check_for_update() catch {
+        e => return InstallOutcome { should_exit: false, message: "检查更新失败: ${e.message}", downloaded_path: "" }
+    }
+    if !res.has_update {
+        return InstallOutcome { should_exit: false, message: "已是最新版本 v${res.current_version}", downloaded_path: "" }
+    }
+    let .Some(asset) = res.asset else {
+        return InstallOutcome { should_exit: false, message: "发现新版本 v${res.latest_version}，但更新清单中没有当前平台（${current_platform_key()}）的安装包，请打开发布页手动下载", downloaded_path: "" }
+    }
+    if !safe_asset_name(asset.name) {
+        return InstallOutcome { should_exit: false, message: "更新包文件名不安全: ${asset.name}", downloaded_path: "" }
+    }
+    let dest = "${strip_trailing_slashes(updates_dir)}/${asset.name}"
+    let saved = download_and_verify_update(asset, dest) catch {
+        e => return InstallOutcome { should_exit: false, message: "下载或 SHA-256 校验失败，已中止安装: ${e.message}", downloaded_path: "" }
+    }
+    let exe = std.sys.Process.self_path() catch {
+        e => return InstallOutcome { should_exit: false, message: "校验通过，但无法定位当前程序路径: $e", downloaded_path: saved.clone() }
+    }
+    let plan = plan_install_target(exe, current_platform_key())
+    if plan.read_only {
+        if plan.kind == "macos-app" || plan.kind == "macos-bin" {
+            open_downloaded_with_os(saved)
+            return InstallOutcome {
+                should_exit: false
+                message: "校验通过，但${plan.reason}，无法自动替换。请先把 Luma Subtitle.app 拖入「应用程序」文件夹，再从那里打开并更新；已为你打开下载好的安装镜像 $saved"
+                downloaded_path: saved.clone()
+            }
+        }
+        return InstallOutcome {
+            should_exit: false
+            message: "校验通过，但${plan.reason}，无法自动替换。已下载到 $saved，请手动解压覆盖"
+            downloaded_path: saved.clone()
+        }
+    }
+    let pid = std.sys.Process.pid()
+    let script_path = if plan.kind == "windows" {
+        "${update_temp_root()}\\luma-update-$pid.ps1"
+    } else {
+        "${update_temp_root()}/luma-update-$pid.sh"
+    }
+    let script = if plan.kind == "windows" {
+        windows_updater_script(pid, saved, plan, script_path)
+    } else if plan.kind == "linux" {
+        linux_updater_script(pid, saved, plan, script_path)
+    } else {
+        macos_updater_script(pid, saved, plan, script_path)
+    }
+    // PowerShell 5.1 reads BOM-less scripts as ANSI; write a UTF-8 BOM so paths are decoded correctly.
+    let bytes = if plan.kind == "windows" {
+        let b: Vec<u8> = [0xefu8, 0xbbu8, 0xbfu8]
+        let src = std.bytes.of_str(script)
+        for i in 0..src.len() {
+            b.push(src[i])
+        }
+        b
+    } else {
+        std.bytes.of_str(script)
+    }
+    std.sys.Fs.write_atomic(script_path, bytes.view_of()) catch {
+        e => return InstallOutcome { should_exit: false, message: "校验通过，但写入更新脚本失败: $e", downloaded_path: saved.clone() }
+    }
+    let launched = if plan.kind == "windows" {
+        launch_detached("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", script_path.clone()])
+    } else {
+        launch_detached("/bin/sh", [script_path.clone()])
+    }
+    if !launched {
+        return InstallOutcome { should_exit: false, message: "校验通过，但无法启动更新安装程序。已下载到 $saved", downloaded_path: saved.clone() }
+    }
+    InstallOutcome {
+        should_exit: true
+        message: "校验通过，正在安装 v${res.latest_version} 并重启..."
+        downloaded_path: saved.clone()
+    }
+}
+
+pub fn default_updates_dir() -> str needs { std.sys.Env } {
+    "${config_dir()}/updates"
 }

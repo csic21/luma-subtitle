@@ -454,3 +454,50 @@ test "luma palette, i18n tr, and source kind detection" {
     assert detect_source_kind("/audio/podcast.wav") == "audio"
     assert detect_source_kind("/subs/episode.srt") == "srt"
 }
+
+test "macos app bundle detection from executable path and read-only dmg location" {
+    let .Some(bundle) = macos_app_bundle_from_exe("/Applications/Luma Subtitle.app/Contents/MacOS/luma_subtitle") else { assert false; return }
+    assert bundle == "/Applications/Luma Subtitle.app"
+    let .Some(vol) = macos_app_bundle_from_exe("/Volumes/Luma Subtitle/Luma Subtitle.app/Contents/MacOS/luma_subtitle") else { assert false; return }
+    assert vol == "/Volumes/Luma Subtitle/Luma Subtitle.app"
+    assert macos_app_bundle_from_exe("/usr/local/bin/luma_subtitle") is .None
+    assert macos_app_bundle_from_exe("/Applications/Luma Subtitle.app/Contents/MacOS/helpers/tool") is .None
+    assert is_macos_readonly_location("/Volumes/Luma Subtitle/Luma Subtitle.app")
+    assert is_macos_readonly_location("/private/var/folders/xy/AppTranslocation/ABC/d/Luma Subtitle.app")
+    assert !is_macos_readonly_location("/Applications/Luma Subtitle.app")
+}
+
+test "updater scripts quote paths safely on macos linux and windows" {
+    assert posix_shell_quote("/Applications/Luma Subtitle.app") == "'/Applications/Luma Subtitle.app'"
+    assert posix_shell_quote("/tmp/it's here") == "'/tmp/it'\\''s here'"
+    assert powershell_quote("C:\\Users\\O'Neil\\Luma") == "'C:\\Users\\O''Neil\\Luma'"
+
+    let mac = InstallPlan { kind: "macos-app", target: "/Applications/Luma Subtitle.app", relaunch: "/Applications/Luma Subtitle.app/Contents/MacOS/luma_subtitle", read_only: false, reason: "" }
+    let ms = macos_updater_script(4242, "/Users/cx/.luma-subtitle/updates/luma's.dmg", mac, "/tmp/luma-update-4242.sh")
+    assert ms.starts_with("#!/bin/sh")
+    assert ms.contains("DMG='/Users/cx/.luma-subtitle/updates/luma'\\''s.dmg'")
+    assert ms.contains("TARGET='/Applications/Luma Subtitle.app'")
+    assert ms.contains("while kill -0 4242")
+    assert ms.contains("hdiutil attach -nobrowse -quiet -mountpoint \"$$MNT\" \"$$DMG\"")
+    assert ms.contains("mv \"$$STAGE\" \"$$TARGET\"")
+    assert ms.contains("hdiutil detach \"$$MNT\" -quiet || hdiutil detach -force \"$$MNT\" -quiet")
+    assert ms.contains("open -n \"$$TARGET\"")
+    assert ms.contains("rm -f '/tmp/luma-update-4242.sh'")
+    assert !ms.contains("$$$")
+
+    let lin = InstallPlan { kind: "linux", target: "/opt/luma", relaunch: "/opt/luma/luma_subtitle", read_only: false, reason: "" }
+    let ls = linux_updater_script(77, "/home/cx/.luma-subtitle/updates/luma.tar.gz", lin, "/tmp/luma-update-77.sh")
+    assert ls.contains("while kill -0 77")
+    assert ls.contains("tar -xzf \"$$ARCHIVE\" -C \"$$STAGE\"")
+    assert ls.contains("DIR='/opt/luma'")
+    assert ls.contains("nohup \"$$EXE\"")
+    assert !ls.contains("$$$")
+
+    let win = InstallPlan { kind: "windows", target: "C:\\Program Files\\Luma", relaunch: "C:\\Program Files\\Luma\\luma_subtitle.exe", read_only: false, reason: "" }
+    let ws = windows_updater_script(99, "C:\\Temp\\luma.zip", win, "C:\\Temp\\luma-update-99.ps1")
+    assert ws.contains("Wait-Process -Id 99")
+    assert ws.contains("Expand-Archive -LiteralPath $$Zip")
+    assert ws.contains("$$Dir = 'C:\\Program Files\\Luma'")
+    assert ws.contains("tinyasr-cli.exe")
+    assert ws.contains("Start-Process -FilePath $$Exe")
+}
