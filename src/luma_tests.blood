@@ -407,3 +407,50 @@ test "tinyasr cli command builder binary candidates and cli flag parsing" {
     assert ov2.asr_engine == "tinyasr"
     assert ov2.tinyasr_language == "yue"
 }
+
+
+test "tauri parity settings normalize concurrency, locale, theme, output_dir, and custom_prompt" {
+    let s = normalize_settings(Settings {
+        output_dir: "  /tmp/subs  "
+        max_concurrency: 99
+        auto_start_next: true
+        custom_prompt: "  保留专有名词 Luma  "
+        locale: "en"
+        ui_theme: "DARK"
+    })
+    assert s.output_dir == "/tmp/subs"
+    assert s.max_concurrency == 4
+    assert s.auto_start_next == true
+    assert s.custom_prompt == "保留专有名词 Luma"
+    assert s.locale == "en-US"
+    assert s.ui_theme == "dark"
+
+    let s_min = normalize_settings(Settings {
+        max_concurrency: 0
+        locale: "zh"
+        ui_theme: "unknown"
+    })
+    assert s_min.max_concurrency == 1
+    assert s_min.locale == "zh-CN"
+    assert s_min.ui_theme == "light"
+}
+
+test "custom translation prompt appends glossary instructions" {
+    let base = translation_system_prompt()
+    assert translation_system_prompt_for("   ") == base
+    let custom = translation_system_prompt_for("术语表：Luma -> 露玛")
+    assert custom.contains("术语表：Luma -> 露玛")
+    assert custom.contains("只输出严格 JSON")
+}
+
+test "luma palette, i18n tr, and source kind detection" {
+    let light = luma_palette("light")
+    let dark = luma_palette("dark")
+    assert !light.is_dark
+    assert dark.is_dark
+    assert tr("zh-CN", "任务队列", "Task Queue") == "任务队列"
+    assert tr("en-US", "任务队列", "Task Queue") == "Task Queue"
+    assert detect_source_kind("/videos/demo.mp4") == "video"
+    assert detect_source_kind("/audio/podcast.wav") == "audio"
+    assert detect_source_kind("/subs/episode.srt") == "srt"
+}

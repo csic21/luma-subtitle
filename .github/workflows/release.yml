@@ -219,7 +219,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
-          Copy-Item "${{ matrix.bin }}", "tools/tinyasr-cli/target/release/tinyasr-cli.exe", "README.md", "README.zh-CN.md", "CHANGELOG.md" -Destination stage/
+          Copy-Item "${{ matrix.bin }}", "tools/tinyasr-cli/target/release/tinyasr-cli.exe", "packaging/icons/icon.ico", "README.md", "README.zh-CN.md", "CHANGELOG.md" -Destination stage/
           $archive = "luma-subtitle-${{ steps.meta.outputs.tag }}-${{ matrix.platform }}.zip"
           Compress-Archive -Path "stage/*" -DestinationPath "dist/$archive" -Force
           Get-Item "dist/$archive"

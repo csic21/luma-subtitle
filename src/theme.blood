@@ -1,0 +1,469 @@
+namespace luma_subtitle
+
+/// Color palette matching Luma Subtitle's original Tauri workbench (Light v1.2.9 base.css)
+/// and classic Luma Dark theme (screenshots/homepage.jpg).
+@derive(Copy)
+pub struct LumaPalette {
+    pub is_dark: bool
+    pub window_bg: ui.Color
+    pub sidebar_bg: ui.Color
+    pub card_bg: ui.Color
+    pub toolbar_bg: ui.Color
+    pub border: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub primary: ui.Color
+    pub primary_hover: ui.Color
+    pub primary_fg: ui.Color
+    pub accent_bg: ui.Color
+    pub accent_ink: ui.Color
+    pub secondary_bg: ui.Color
+    pub secondary_hover: ui.Color
+    pub secondary_fg: ui.Color
+    pub danger: ui.Color
+    pub danger_bg: ui.Color
+    pub success: ui.Color
+    pub success_bg: ui.Color
+    pub warn: ui.Color
+    pub warn_bg: ui.Color
+}
+
+pub fn luma_palette(theme_name: str) -> LumaPalette {
+    if normalize_ui_theme(theme_name) == "dark" {
+        LumaPalette {
+            is_dark: true
+            window_bg: ui.Color.from_rgb(0x110e0cu32, 1.0)
+            sidebar_bg: ui.Color.from_rgb(0x16120fu32, 1.0)
+            card_bg: ui.Color.from_rgb(0x1b1612u32, 1.0)
+            toolbar_bg: ui.Color.from_rgb(0x211b15u32, 1.0)
+            border: ui.Color.from_rgb(0x3d3020u32, 1.0)
+            text: ui.Color.from_rgb(0xf6efe6u32, 1.0)
+            muted: ui.Color.from_rgb(0xa89b8cu32, 1.0)
+            primary: ui.Color.from_rgb(0xf2be63u32, 1.0)
+            primary_hover: ui.Color.from_rgb(0xf7cb79u32, 1.0)
+            primary_fg: ui.Color.from_rgb(0x261909u32, 1.0)
+            accent_bg: ui.Color.from_rgb(0x2e2315u32, 1.0)
+            accent_ink: ui.Color.from_rgb(0xf2be63u32, 1.0)
+            secondary_bg: ui.Color.from_rgb(0x25292du32, 1.0)
+            secondary_hover: ui.Color.from_rgb(0x31363bu32, 1.0)
+            secondary_fg: ui.Color.from_rgb(0xe8e2d9u32, 1.0)
+            danger: ui.Color.from_rgb(0xe56b65u32, 1.0)
+            danger_bg: ui.Color.from_rgb(0x381a18u32, 1.0)
+            success: ui.Color.from_rgb(0x52b788u32, 1.0)
+            success_bg: ui.Color.from_rgb(0x162d22u32, 1.0)
+            warn: ui.Color.from_rgb(0xf2be63u32, 1.0)
+            warn_bg: ui.Color.from_rgb(0x332713u32, 1.0)
+        }
+    } else {
+        // Exact v1.2.9 Tauri workbench light palette (src/styles/base.css)
+        LumaPalette {
+            is_dark: false
+            window_bg: ui.Color.from_rgb(0xf5f6f7u32, 1.0)
+            sidebar_bg: ui.Color.from_rgb(0xf3f4f5u32, 1.0)
+            card_bg: ui.Color.from_rgb(0xffffffu32, 1.0)
+            toolbar_bg: ui.Color.from_rgb(0xf7f8f9u32, 1.0)
+            border: ui.Color.from_rgb(0xdfe4e8u32, 1.0)
+            text: ui.Color.from_rgb(0x24292eu32, 1.0)
+            muted: ui.Color.from_rgb(0x59636du32, 1.0)
+            primary: ui.Color.from_rgb(0xedb95eu32, 1.0)
+            primary_hover: ui.Color.from_rgb(0xe4ac49u32, 1.0)
+            primary_fg: ui.Color.from_rgb(0x352411u32, 1.0)
+            accent_bg: ui.Color.from_rgb(0xfff5e0u32, 1.0)
+            accent_ink: ui.Color.from_rgb(0xa46b19u32, 1.0)
+            secondary_bg: ui.Color.from_rgb(0xeef0f2u32, 1.0)
+            secondary_hover: ui.Color.from_rgb(0xe3e7ebu32, 1.0)
+            secondary_fg: ui.Color.from_rgb(0x303840u32, 1.0)
+            danger: ui.Color.from_rgb(0xb32628u32, 1.0)
+            danger_bg: ui.Color.from_rgb(0xfdececu32, 1.0)
+            success: ui.Color.from_rgb(0x226849u32, 1.0)
+            success_bg: ui.Color.from_rgb(0xe8f3edu32, 1.0)
+            warn: ui.Color.from_rgb(0x946017u32, 1.0)
+            warn_bg: ui.Color.from_rgb(0xfff5e0u32, 1.0)
+        }
+    }
+}
+
+pub fn tr(locale: str, zh: str, en: str) -> str {
+    if normalize_locale(locale) == "en-US" { en.clone() } else { zh.clone() }
+}
+
+/// Renders the exact retro Luma Subtitle logo mark from src/assets/luma-logo-mark.svg:
+/// diagonal warm bun gold (#ffc768), retro red (#e2392d), and deep teal (#0d3333)
+/// inside a #031616 bordered rounded square with a cream (#fff0c2) subtitle frame.
+pub fn draw_luma_logo_mark<Msg>(mut v: ui.View<Msg>, key: str, size: f32) {
+    let dark_edge = ui.Color.from_rgb(0x031616u32, 1.0)
+    let box_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x0d3333u32, 1.0))
+        border: .Some(dark_edge)
+        border_w: 1.5
+        radius: size * 0.22
+        clip_children: true
+    })
+    v.canvas_static_styled(key, ui.Size { w: size, h: size }, box_st) { mut ctx =>
+        let s = size
+        let gold = ui.Color.from_rgb(0xffc768u32, 1.0)
+        let red = ui.Color.from_rgb(0xe2392du32, 1.0)
+        let teal = ui.Color.from_rgb(0x0d3333u32, 1.0)
+        let cream = ui.Color.from_rgb(0xfff0c2u32, 1.0)
+
+        // Diagonal band 1 (top-left gold: x + y <= 0.86 * s)
+        let k1 = s * 0.86
+        ctx.tri_solid(
+            ui.canvas.Pt.new(0.0, 0.0),
+            ui.canvas.Pt.new(k1, 0.0),
+            ui.canvas.Pt.new(0.0, k1),
+            gold,
+            0u32,
+        )
+
+        // Diagonal band 2 (middle retro red: 0.86*s .. 1.38*s)
+        let k2 = s * 1.38
+        ctx.tri_solid(
+            ui.canvas.Pt.new(k1, 0.0),
+            ui.canvas.Pt.new(s, 0.0),
+            ui.canvas.Pt.new(0.0, k1),
+            red,
+            0u32,
+        )
+        ctx.tri_solid(
+            ui.canvas.Pt.new(s, 0.0),
+            ui.canvas.Pt.new(s, k2 - s),
+            ui.canvas.Pt.new(0.0, k1),
+            red,
+            0u32,
+        )
+        ctx.tri_solid(
+            ui.canvas.Pt.new(s, k2 - s),
+            ui.canvas.Pt.new(k2 - s, s),
+            ui.canvas.Pt.new(0.0, s),
+            red,
+            0u32,
+        )
+        ctx.tri_solid(
+            ui.canvas.Pt.new(s, k2 - s),
+            ui.canvas.Pt.new(0.0, s),
+            ui.canvas.Pt.new(0.0, k1),
+            red,
+            0u32,
+        )
+
+        // Diagonal band 3 (bottom-right deep teal)
+        ctx.tri_solid(
+            ui.canvas.Pt.new(s, k2 - s),
+            ui.canvas.Pt.new(s, s),
+            ui.canvas.Pt.new(k2 - s, s),
+            teal,
+            0u32,
+        )
+
+        // Cream subtitle card outline (#fff0c2)
+        let stroke = ui.canvas.StrokeStyle {
+            width: if s >= 30.0 { 2.2 } else { 1.8 }
+            ink: cream
+            caps: ui.CAP_ROUND
+        }
+        let x0 = s * 0.24
+        let y0 = s * 0.30
+        let x1 = s * 0.76
+        let y1 = s * 0.70
+        ctx.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), stroke)
+        ctx.line(ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), stroke)
+        ctx.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), stroke)
+        ctx.line(ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0, y0), stroke)
+
+        // Four caption bars inside the subtitle box
+        let ly1 = s * 0.46
+        let ly2 = s * 0.58
+        ctx.line(ui.canvas.Pt.new(s * 0.34, ly1), ui.canvas.Pt.new(s * 0.44, ly1), stroke)
+        ctx.line(ui.canvas.Pt.new(s * 0.52, ly1), ui.canvas.Pt.new(s * 0.66, ly1), stroke)
+        ctx.line(ui.canvas.Pt.new(s * 0.34, ly2), ui.canvas.Pt.new(s * 0.50, ly2), stroke)
+        ctx.line(ui.canvas.Pt.new(s * 0.58, ly2), ui.canvas.Pt.new(s * 0.66, ly2), stroke)
+    }
+}
+
+pub fn luma_card<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    pal: LumaPalette,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(pal.card_bg)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0
+    })
+    v.col(key, ui.Box { w: .Fill, gap: 10.0, style: st }.with_pad_all(14.0), body)
+}
+
+pub fn luma_card_titled<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    subtitle: str,
+    pal: LumaPalette,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(pal.card_bg)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0
+    })
+    v.col(key, ui.Box { w: .Fill, gap: 10.0, style: st }.with_pad_all(14.0)) { mut v =>
+        let title_st = v.style(ui.Style {
+            color: .Some(pal.text)
+            font: ui.Font { size_pt: 14.0 }
+        })
+        let sub_st = v.style(ui.Style {
+            color: .Some(pal.muted)
+            font: ui.Font { size_pt: 12.0 }
+        })
+        v.col("$key-hdr", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.text("$key-title", title, title_st)
+            if !subtitle.is_empty() {
+                v.text("$key-sub", subtitle, sub_st)
+            }
+        }
+        body(mut v)
+    }
+}
+
+pub fn luma_field<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    field: ui.TextField,
+    pal: LumaPalette,
+    on_change: |move ui.FieldChange| -> Msg,
+) {
+    if pal.is_dark {
+        ui.kit.field(mut v, key, label, field, .Dark, on_change)
+    } else {
+        ui.kit.field(mut v, key, label, field, .Light, on_change)
+    }
+}
+
+pub fn luma_progress<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    value: f32,
+    width: f32,
+    pal: LumaPalette,
+) {
+    if pal.is_dark {
+        ui.kit.progress_bar(mut v, key, value, width, .Dark)
+    } else {
+        ui.kit.progress_bar(mut v, key, value, width, .Light)
+    }
+}
+
+pub fn luma_checkbox<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    checked: bool,
+    pal: LumaPalette,
+    move msg: Msg,
+) {
+    let mark = if checked { "☑" } else { "☐" }
+    let text = if label.is_empty() { mark.clone() } else { "$mark $label" }
+    let st = if checked {
+        v.style(ui.Style {
+            bg: .Some(pal.accent_bg)
+            hover_bg: .Some(pal.accent_bg)
+            border: .Some(pal.primary)
+            border_w: 1.0
+            radius: 6.0
+            color: .Some(pal.accent_ink)
+            font: ui.Font { size_pt: 12.5 }
+            pad: ui.Insets.xy(8.0, 4.0)
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(pal.toolbar_bg)
+            hover_bg: .Some(pal.secondary_bg)
+            border: .Some(pal.border)
+            border_w: 1.0
+            radius: 6.0
+            color: .Some(pal.secondary_fg)
+            font: ui.Font { size_pt: 12.5 }
+            pad: ui.Insets.xy(8.0, 4.0)
+        })
+    }
+    v.button_styled(key, text, st, move msg)
+}
+
+pub fn luma_btn_primary<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    pal: LumaPalette,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(pal.primary)
+        hover_bg: .Some(pal.primary_hover)
+        border: .Some(pal.primary_hover)
+        border_w: 1.0
+        radius: 6.0
+        color: .Some(pal.primary_fg)
+        font: ui.Font { size_pt: 13.0 }
+        pad: ui.Insets.xy(12.0, 6.0)
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+pub fn luma_btn_secondary<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    pal: LumaPalette,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(pal.secondary_bg)
+        hover_bg: .Some(pal.secondary_hover)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 6.0
+        color: .Some(pal.secondary_fg)
+        font: ui.Font { size_pt: 12.5 }
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+pub fn luma_btn_danger<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    pal: LumaPalette,
+    move msg: Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(pal.danger_bg)
+        hover_bg: .Some(pal.danger_bg)
+        border: .Some(pal.danger)
+        border_w: 1.0
+        radius: 6.0
+        color: .Some(pal.danger)
+        font: ui.Font { size_pt: 12.5 }
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+pub fn luma_btn_pill<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    pal: LumaPalette,
+    move msg: Msg,
+) {
+    let st = if active {
+        v.style(ui.Style {
+            bg: .Some(pal.accent_bg)
+            hover_bg: .Some(pal.accent_bg)
+            border: .Some(pal.accent_ink)
+            border_w: 1.0
+            radius: 6.0
+            color: .Some(pal.accent_ink)
+            font: ui.Font { size_pt: 12.0 }
+            pad: ui.Insets.xy(9.0, 4.0)
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(pal.toolbar_bg)
+            hover_bg: .Some(pal.secondary_bg)
+            border: .Some(pal.border)
+            border_w: 1.0
+            radius: 6.0
+            color: .Some(pal.muted)
+            font: ui.Font { size_pt: 12.0 }
+            pad: ui.Insets.xy(9.0, 4.0)
+        })
+    }
+    v.button_styled(key, label, st, move msg)
+}
+
+pub fn luma_nav_item<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    pal: LumaPalette,
+    move msg: Msg,
+) {
+    let st = if active {
+        v.style(ui.Style {
+            bg: .Some(pal.accent_bg)
+            hover_bg: .Some(pal.accent_bg)
+            border: .Some(pal.primary)
+            border_w: 1.0
+            radius: 6.0
+            color: .Some(pal.accent_ink)
+            font: ui.Font { size_pt: 13.0 }
+            pad: ui.Insets.xy(10.0, 8.0)
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(pal.sidebar_bg)
+            hover_bg: .Some(pal.secondary_bg)
+            radius: 6.0
+            color: .Some(pal.secondary_fg)
+            font: ui.Font { size_pt: 13.0 }
+            pad: ui.Insets.xy(10.0, 8.0)
+        })
+    }
+    v.button_box(key, label, .Fill, .Hug, st, move msg)
+}
+
+pub fn luma_badge<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    bg: ui.Color,
+    fg: ui.Color,
+    border: ui.Color,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border: .Some(border)
+        border_w: 1.0
+        radius: 99.0
+        color: .Some(fg)
+        font: ui.Font { size_pt: 11.5 }
+        pad: ui.Insets.xy(8.0, 2.0)
+    })
+    v.text(key, label, st)
+}
+
+pub fn luma_metric_card<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value_str: str,
+    value_color: ui.Color,
+    pal: LumaPalette,
+) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.card_bg)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 8.0
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(pal.muted)
+        font: ui.Font { size_pt: 12.0 }
+    })
+    let val_st = v.style(ui.Style {
+        color: .Some(value_color)
+        font: ui.Font { size_pt: 22.0 }
+    })
+    v.col(key, ui.Box { w: .Fill, gap: 4.0, style: card_st }.with_pad_all(12.0)) { mut v =>
+        v.text("$key-lbl", label, lbl_st)
+        v.text("$key-val", value_str, val_st)
+    }
+}

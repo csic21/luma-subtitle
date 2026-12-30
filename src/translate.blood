@@ -172,6 +172,16 @@ pub fn translation_system_prompt() -> str {
     "你是一位专业的字幕翻译助手，为语言学习者提供准确的翻译参考。字幕内容来自公开的影视作品，请忠实翻译原文含义，不添加评判；长时间重复的语气词或拖音可简短译出并加省略号。只输出严格 JSON，不输出 Markdown、解释、寒暄或思考过程。"
 }
 
+pub fn translation_system_prompt_for(custom_prompt: str) -> str {
+    let base = translation_system_prompt()
+    let extra = custom_prompt.trim()
+    if extra.is_empty() {
+        base
+    } else {
+        "$base\n\n额外翻译与术语要求：\n$extra"
+    }
+}
+
 pub fn build_shard_user_prompt(
     target_language: str,
     shard: [SubtitleSegment],
@@ -199,7 +209,7 @@ pub fn build_chat_request_json(
 ) -> str {
     let user_prompt = build_shard_user_prompt(settings.target_language, shard, shard_idx, total_shards)
     let messages: Vec<ChatMessage> = [
-        ChatMessage { role: "system", content: translation_system_prompt() }
+        ChatMessage { role: "system", content: translation_system_prompt_for(settings.custom_prompt) }
         ChatMessage { role: "user", content: user_prompt }
     ]
     let temp = normalize_temperature(settings.temperature)
