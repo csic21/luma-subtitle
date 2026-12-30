@@ -1,0 +1,403 @@
+namespace luma_subtitle
+
+@derive(std.Eq, std.Show)
+pub struct TranslateError {
+    pub message: str
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct TranslationCheckpoint {
+    pub version: u32
+    pub target_language: str
+    pub source_fingerprint: str
+    pub translations: Vec<TranslatedSegment>
+}
+
+@derive(std.Eq, std.Show)
+pub struct TranslationOutcome {
+    pub translations: Vec<TranslatedSegment>
+    pub total_segments: u64
+    pub completed_segments: u64
+    pub resumed_from_checkpoint: u64
+    pub completed: bool
+    pub error_message: Option<str>
+}
+
+/// Swappable HTTP POST transport so production uses system `curl` (audited OS TLS,
+/// avoiding Blood pre-alpha `pkg/tls`) while unit tests inject deterministic mock responses.
+pub service HttpTransport default CurlTransport {
+    fn post_json(url: str, api_key: str, body_json: str) -> str fails { TranslateError }
+}
+
+pub layer CurlTransport: HttpTransport needs { std.sys.Process, std.sys.Fs } {
+    fn post_json(url: str, api_key: str, body_json: str) -> str fails { TranslateError } {
+        let tmp_req = "/tmp/luma-subtitle-req-${std.sys.Process.pid()}.json"
+        std.sys.Fs.write_atomic(tmp_req, std.bytes.of_str(body_json).view_of()) catch {
+            e => fail TranslateError { message: "写入临时请求体失败: $e" }
+        }
+        defer {
+            std.sys.Fs.remove(tmp_req) catch { _ => () }
+        }
+        let args: Vec<str> = [
+            "-fsS",
+            "--max-time", "180",
+            "-X", "POST",
+            "-H", "Content-Type: application/json",
+        ]
+        if !api_key.trim().is_empty() {
+            args.push("-H")
+            args.push("Authorization: Bearer ${api_key.trim()}")
+        }
+        args.push("--data-binary")
+        args.push("@$tmp_req")
+        args.push(url.clone())
+        let cmd = std.sys.Command {
+            program: "curl"
+            args: args
+            cwd: ""
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 185000000000
+        }
+        let out = std.sys.Process.run_status(cmd) catch {
+            e => fail TranslateError { message: "启动 curl 请求翻译接口失败: $e" }
+        }
+        match out.status {
+            .Code(0) => out.stdout
+            _ => fail TranslateError { message: "翻译 API 请求失败: ${out.stderr.trim()}" }
+        }
+    }
+}
+
+pub fn load_checkpoint(path: str, target_language: str, fingerprint: str) -> Vec<TranslatedSegment> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { _ => false }
+    if !exists {
+        return []
+    }
+    let body = std.sys.Fs.read_text(path) catch { _ => return [] }
+    let cp = std.json.decode<TranslationCheckpoint>(body) catch { _ => return [] }
+    if cp.version != 1 {
+        return []
+    }
+    if cp.target_language.trim() != target_language.trim() {
+        return []
+    }
+    if cp.source_fingerprint != fingerprint {
+        return []
+    }
+    let out: Vec<TranslatedSegment> = []
+    for i in 0..cp.translations.len() {
+        let item = cp.translations[i]
+        if !item.text.trim().is_empty() {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+pub fn save_checkpoint(
+    path: str,
+    target_language: str,
+    fingerprint: str,
+    translations: [TranslatedSegment],
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if parent_dir(path) is .Some(dir) {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    let items: Vec<TranslatedSegment> = []
+    for i in 0..translations.len() {
+        if !translations[i].text.trim().is_empty() {
+            items.push(translations[i].clone())
+        }
+    }
+    let cp = TranslationCheckpoint {
+        version: 1
+        target_language: target_language.trim().clone()
+        source_fingerprint: fingerprint.clone()
+        translations: items
+    }
+    let encoded = std.json.encode(cp)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(encoded).view_of())?
+}
+
+fn has_translated_id(done: [TranslatedSegment], id: u64) -> bool {
+    for i in 0..done.len() {
+        if done[i].id == id && !done[i].text.trim().is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn remaining_segments(segments: [SubtitleSegment], done: [TranslatedSegment]) -> Vec<SubtitleSegment> {
+    let out: Vec<SubtitleSegment> = []
+    for i in 0..segments.len() {
+        if !has_translated_id(done, segments[i].id) {
+            out.push(segments[i].clone())
+        }
+    }
+    out
+}
+
+pub fn shard_segments(segments: [SubtitleSegment], shard_size: u64) -> Vec<Vec<SubtitleSegment>> {
+    let size = normalize_shard_size(shard_size)
+    let shards: Vec<Vec<SubtitleSegment>> = []
+    let i: u64 = 0
+    while i < segments.len() {
+        let end = if i + size < segments.len() { i + size } else { segments.len() }
+        let chunk: Vec<SubtitleSegment> = []
+        for j in i..end {
+            chunk.push(segments[j].clone())
+        }
+        shards.push(chunk)
+        i = end
+    }
+    shards
+}
+
+@derive(std.Json)
+struct PromptCue {
+    id: u64
+    time: str
+    text: str
+}
+
+@derive(std.Json)
+struct ChatMessage {
+    role: str
+    content: str
+}
+
+pub fn translation_system_prompt() -> str {
+    "你是一位专业的字幕翻译助手，为语言学习者提供准确的翻译参考。字幕内容来自公开的影视作品，请忠实翻译原文含义，不添加评判；长时间重复的语气词或拖音可简短译出并加省略号。只输出严格 JSON，不输出 Markdown、解释、寒暄或思考过程。"
+}
+
+pub fn build_shard_user_prompt(
+    target_language: str,
+    shard: [SubtitleSegment],
+    shard_idx: u64,
+    total_shards: u64,
+) -> str {
+    let cues: Vec<PromptCue> = []
+    for i in 0..shard.len() {
+        let seg = shard[i]
+        cues.push(PromptCue {
+            id: seg.id
+            time: "${format_srt_time(seg.start_ms)} --> ${format_srt_time(seg.end_ms)}"
+            text: collapse_repeated_vocalization(seg.text)
+        })
+    }
+    let input_json = std.json.encode(cues)
+    "任务：把字幕分片翻译成$target_language。\n当前分片：$shard_idx/$total_shards\n当前分片字幕条数：${shard.len()}\n\n严格规则：\n1. 只翻译 text，不要修改 id。\n2. 不得跳过、合并、拆分或重排条目。\n3. 只输出严格 JSON，格式必须是：{\"items\":[{\"id\":1,\"text\":\"译文\"}]}。\n4. items 数量必须等于当前分片字幕条数。\n5. 不要输出时间轴、原文、Markdown、解释、寒暄、思考过程或 <think> 内容。\n\n输入 JSON：\n$input_json"
+}
+
+pub fn build_chat_request_json(
+    settings: Settings,
+    shard: [SubtitleSegment],
+    shard_idx: u64,
+    total_shards: u64,
+) -> str {
+    let user_prompt = build_shard_user_prompt(settings.target_language, shard, shard_idx, total_shards)
+    let messages: Vec<ChatMessage> = [
+        ChatMessage { role: "system", content: translation_system_prompt() }
+        ChatMessage { role: "user", content: user_prompt }
+    ]
+    let temp = normalize_temperature(settings.temperature)
+    let model_json = std.json.encode(settings.model)
+    let msgs_json = std.json.encode(messages)
+    let marker = "${settings.model.lower()} ${settings.base_url.lower()}"
+    let extra = ""
+    if marker.contains("qwen") || marker.contains("dashscope") || marker.contains("aliyun") {
+        extra.push(",\"enable_thinking\":false")
+    }
+    if marker.contains("deepseek") {
+        extra.push(",\"thinking\":{\"type\":\"disabled\"}")
+    }
+    "{\"model\":$model_json,\"temperature\":$temp,\"max_tokens\":32768,\"messages\":$msgs_json$extra}"
+}
+
+pub fn strip_think_and_fences(raw: str) -> str {
+    let s = raw.trim().clone()
+    // Strip <think>...</think> if present
+    while true {
+        let open = s.find("<think>") catch { _ => s.len() }
+        let close = s.find("</think>") catch { _ => s.len() }
+        if open < s.len() && close < s.len() && close > open {
+            let before = s[0..open].clone()
+            let after = s[(close + 8)..s.len()].clone()
+            s = "$before$after".trim().clone()
+        } else {
+            break
+        }
+    }
+    // Extract JSON object between first { and last }
+    let first_brace = s.find("{") catch { _ => s.len() }
+    if first_brace < s.len() {
+        let last_brace = s.len()
+        let i = s.len()
+        while i > first_brace {
+            i -= 1
+            if s.byte(i) == '}' {
+                last_brace = i
+                break
+            }
+        }
+        if last_brace > first_brace && last_brace < s.len() {
+            return s[first_brace..(last_brace + 1)].clone()
+        }
+    }
+    s
+}
+
+@derive(std.Json)
+struct ItemsPayload {
+    items: Vec<TranslatedSegment>
+}
+
+pub fn parse_translation_response(
+    raw_response_json: str,
+    expected_ids: [u64],
+) -> Vec<TranslatedSegment> fails { TranslateError } {
+    let root = std.json.Cursor.new(std.bytes.of_str(raw_response_json).view_of())
+    let choices_opt = root.get_field("choices") catch {
+        e => fail TranslateError { message: "翻译响应不是有效 JSON: ${e.format()}" }
+    }
+    let .Some(choices_cur) = choices_opt else {
+        fail TranslateError { message: "翻译响应缺少 choices 字段" }
+    }
+    let c = choices_cur
+    let first_opt = c.next_elem() catch {
+        e => fail TranslateError { message: "解析 choices 失败: ${e.format()}" }
+    }
+    let .Some(first_choice) = first_opt else {
+        fail TranslateError { message: "翻译响应 choices 为空" }
+    }
+    let msg_opt = first_choice.get_field("message") catch { _ => .None }
+    let .Some(msg_cur) = msg_opt else {
+        fail TranslateError { message: "翻译响应缺少 message 字段" }
+    }
+    let content_opt = msg_cur.get_field("content") catch { _ => .None }
+    let .Some(content_cur) = content_opt else {
+        fail TranslateError { message: "翻译响应缺少 message.content" }
+    }
+    let content = content_cur.as_str() catch {
+        e => fail TranslateError { message: "读取 message.content 失败: ${e.format()}" }
+    }
+    let cleaned = strip_think_and_fences(content)
+    let payload = std.json.decode<ItemsPayload>(cleaned) catch {
+        e => fail TranslateError { message: "解析译文 JSON 失败: ${e.format()}" }
+    }
+    let result: Vec<TranslatedSegment> = []
+    for i in 0..expected_ids.len() {
+        let want_id = expected_ids[i]
+        let found: Option<str> = .None
+        for j in 0..payload.items.len() {
+            if payload.items[j].id == want_id && !payload.items[j].text.trim().is_empty() {
+                found = .Some(normalize_subtitle_text(payload.items[j].text))
+                break
+            }
+        }
+        let .Some(text) = found else {
+            fail TranslateError { message: "模型译文缺少字幕条 id=$want_id" }
+        }
+        result.push(TranslatedSegment { id: want_id, text: text })
+    }
+    result
+}
+
+fn merge_translations(mut acc: Vec<TranslatedSegment>, incoming: [TranslatedSegment]) {
+    for i in 0..incoming.len() {
+        let item = incoming[i]
+        let replaced = false
+        for j in 0..acc.len() {
+            if acc[j].id == item.id {
+                acc[j] = item.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            acc.push(item.clone())
+        }
+    }
+}
+
+/// Translates `segments` in shards with retry and per-shard checkpointing.
+/// If a later shard fails (e.g. Ollama / LM Studio drops connection mid-run),
+/// all previously completed shards remain saved at `checkpoint_path` and calling
+/// `translate_with_resume` again continues directly from the remaining segments.
+pub fn translate_with_resume(
+    segments: [SubtitleSegment],
+    settings: Settings,
+    checkpoint_path: str,
+) -> TranslationOutcome needs { HttpTransport, std.sys.Fs } {
+    let norm = normalize_settings(settings)
+    let fp = source_fingerprint(segments)
+    let done = load_checkpoint(checkpoint_path, norm.target_language, fp)
+    let resumed_count = done.len()
+    let pending = remaining_segments(segments, done)
+    if pending.is_empty() {
+        return TranslationOutcome {
+            translations: done
+            total_segments: segments.len()
+            completed_segments: segments.len()
+            resumed_from_checkpoint: resumed_count
+            completed: true
+            error_message: .None
+        }
+    }
+    let url = chat_completions_url(norm.base_url, norm.base_url_is_complete)
+    let shards = shard_segments(pending, norm.translation_shard_size)
+    let total_shards = shards.len()
+    for s_idx in 0..total_shards {
+        let shard = shards[s_idx]
+        let expected_ids: Vec<u64> = []
+        for k in 0..shard.len() {
+            expected_ids.push(shard[k].id)
+        }
+        let req_json = build_chat_request_json(norm, shard, s_idx + 1, total_shards)
+        let attempt: u64 = 0
+        let shard_ok = false
+        let last_err = ""
+        while attempt < norm.max_retries && !shard_ok {
+            attempt += 1
+            let resp_res: Option<str> = try { .Some(HttpTransport.post_json(url, norm.api_key, req_json)?) } catch {
+                e => {
+                    last_err = e.message
+                    .None
+                }
+            }
+            if resp_res is .Some(raw) {
+                let parsed: Option<Vec<TranslatedSegment>> = try { .Some(parse_translation_response(raw, expected_ids)?) } catch {
+                    e => {
+                        last_err = e.message
+                        .None
+                    }
+                }
+                if parsed is .Some(items) {
+                    merge_translations(mut done, items)
+                    save_checkpoint(checkpoint_path, norm.target_language, fp, done) catch { _ => () }
+                    shard_ok = true
+                }
+            }
+        }
+        if !shard_ok {
+            return TranslationOutcome {
+                translations: done
+                total_segments: segments.len()
+                completed_segments: done.len()
+                resumed_from_checkpoint: resumed_count
+                completed: false
+                error_message: .Some("分片 ${s_idx + 1}/$total_shards 翻译失败（已保存 ${done.len()}/${segments.len()} 条断点，可随时续翻）: $last_err")
+            }
+        }
+    }
+    TranslationOutcome {
+        translations: done
+        total_segments: segments.len()
+        completed_segments: done.len()
+        resumed_from_checkpoint: resumed_count
+        completed: true
+        error_message: .None
+    }
+}

@@ -1,0 +1,637 @@
+namespace luma_subtitle
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SubtitleSegment {
+    pub id: u64
+    pub start_ms: u64
+    pub end_ms: u64
+    pub text: str
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct TranslatedSegment {
+    pub id: u64
+    pub text: str
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ExportFormat {
+    Srt
+    Vtt
+    Ass
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BilingualMode {
+    TranslatedOnly
+    SourceOnly
+    BilingualTranslatedFirst
+    BilingualSourceFirst
+}
+
+@derive(std.Eq, std.Show)
+pub struct SubtitleError {
+    pub message: str
+}
+
+pub fn export_format_from_str(s: str) -> ExportFormat {
+    match s.lower() {
+        "vtt" | "webvtt" => .Vtt
+        "ass" | "ssa" => .Ass
+        _ => .Srt
+    }
+}
+
+pub fn export_format_ext(fmt: ExportFormat) -> str {
+    match fmt {
+        .Srt => "srt"
+        .Vtt => "vtt"
+        .Ass => "ass"
+    }
+}
+
+pub fn bilingual_mode_from_str(s: str) -> BilingualMode {
+    match s.lower() {
+        "source_only" | "source" => .SourceOnly
+        "bilingual_translated_first" | "bilingual" => .BilingualTranslatedFirst
+        "bilingual_source_first" => .BilingualSourceFirst
+        _ => .TranslatedOnly
+    }
+}
+
+pub fn bilingual_mode_key(mode: BilingualMode) -> str {
+    match mode {
+        .TranslatedOnly => "translated_only"
+        .SourceOnly => "source_only"
+        .BilingualTranslatedFirst => "bilingual_translated_first"
+        .BilingualSourceFirst => "bilingual_source_first"
+    }
+}
+
+fn pad2(v: u64) -> str {
+    if v < 10 { "0$v" } else { "$v" }
+}
+
+fn pad3(v: u64) -> str {
+    if v < 10 {
+        "00$v"
+    } else if v < 100 {
+        "0$v"
+    } else {
+        "$v"
+    }
+}
+
+pub fn format_srt_time(ms: u64) -> str {
+    let hours = ms / 3600000
+    let mins = (ms % 3600000) / 60000
+    let secs = (ms % 60000) / 1000
+    let millis = ms % 1000
+    "${pad2(hours)}:${pad2(mins)}:${pad2(secs)},${pad3(millis)}"
+}
+
+pub fn format_vtt_time(ms: u64) -> str {
+    let hours = ms / 3600000
+    let mins = (ms % 3600000) / 60000
+    let secs = (ms % 60000) / 1000
+    let millis = ms % 1000
+    "${pad2(hours)}:${pad2(mins)}:${pad2(secs)}.${pad3(millis)}"
+}
+
+pub fn format_ass_time(ms: u64) -> str {
+    let hours = ms / 3600000
+    let mins = (ms % 3600000) / 60000
+    let secs = (ms % 60000) / 1000
+    let cs = (ms % 1000) / 10
+    "$hours:${pad2(mins)}:${pad2(secs)}.${pad2(cs)}"
+}
+
+pub fn normalize_subtitle_text(raw: str) -> str {
+    let out = ""
+    let prev_space = true
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    let i: u64 = 0
+    while i < n {
+        let b = trimmed.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            if !prev_space {
+                out.push(" ")
+                prev_space = true
+            }
+            i += 1
+        } else {
+            let j = i + 1
+            while j < n {
+                let nb = trimmed.byte(j)
+                if nb == ' ' || nb == '\t' || nb == '\r' || nb == '\n' {
+                    break
+                }
+                j += 1
+            }
+            out.push(trimmed[i..j])
+            prev_space = false
+            i = j
+        }
+    }
+    out.trim().clone()
+}
+
+pub fn parse_u64_digits(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+pub fn parse_timestamp_ms(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let sp = t.find(" ") catch { _ => t.len() }
+    let clean = if sp < t.len() { t[0..sp].clone() } else { t.clone() }
+    let parts = clean.split(":")
+    let hours: u64 = 0
+    let mins: u64 = 0
+    let sec_part = ""
+    if parts.len() == 3 {
+        let .Some(h) = parse_u64_digits(parts[0]) else { return .None }
+        let .Some(m) = parse_u64_digits(parts[1]) else { return .None }
+        hours = h
+        mins = m
+        sec_part = parts[2].clone()
+    } else if parts.len() == 2 {
+        let .Some(m) = parse_u64_digits(parts[0]) else { return .None }
+        mins = m
+        sec_part = parts[1].clone()
+    } else {
+        return .None
+    }
+
+    let comma = sec_part.find(",") catch { _ => sec_part.len() }
+    let dot = sec_part.find(".") catch { _ => sec_part.len() }
+    let sep_idx: Option<u64> = if comma < sec_part.len() { .Some(comma) } else if dot < sec_part.len() { .Some(dot) } else { .None }
+    let secs: u64 = 0
+    let ms: u64 = 0
+    match sep_idx {
+        .Some(idx) => {
+            let .Some(s) = parse_u64_digits(sec_part[0..idx]) else { return .None }
+            secs = s
+            let frac = sec_part[(idx + 1)..sec_part.len()].trim()
+            if frac.len() == 1 {
+                let .Some(f) = parse_u64_digits(frac) else { return .None }
+                ms = f * 100
+            } else if frac.len() == 2 {
+                let .Some(f) = parse_u64_digits(frac) else { return .None }
+                ms = f * 10
+            } else if frac.len() >= 3 {
+                let .Some(f) = parse_u64_digits(frac[0..3]) else { return .None }
+                ms = f
+            }
+        }
+        .None => {
+            let .Some(s) = parse_u64_digits(sec_part) else { return .None }
+            secs = s
+        }
+    }
+    .Some(hours * 3600000 + mins * 60000 + secs * 1000 + ms)
+}
+
+pub fn parse_time_range(line: str) -> Option<(u64, u64)> {
+    let arrow = line.find("-->") catch { _ => return .None }
+    let left = line[0..arrow].trim()
+    let right = line[(arrow + 3)..line.len()].trim()
+    let .Some(start_ms) = parse_timestamp_ms(left) else { return .None }
+    let .Some(end_ms) = parse_timestamp_ms(right) else { return .None }
+    let safe_end = if end_ms <= start_ms { start_ms + 1 } else { end_ms }
+    .Some((start_ms, safe_end))
+}
+
+fn strip_utf8_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 {
+        s[3..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+fn normalize_newlines(s: str) -> str {
+    s.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+pub fn parse_srt(body: str) -> Vec<SubtitleSegment> fails { SubtitleError } {
+    let cleaned = normalize_newlines(strip_utf8_bom(body))
+    let lines = cleaned.split("\n")
+    let segments: Vec<SubtitleSegment> = []
+    let i: u64 = 0
+    let next_id: u64 = 1
+
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            i += 1
+            continue
+        }
+        let cue_id = next_id
+        let time_line_idx = i
+        if parse_time_range(line) is .None {
+            if parse_u64_digits(line) is .Some(parsed_id) {
+                cue_id = parsed_id
+                time_line_idx = i + 1
+            } else {
+                i += 1
+                continue
+            }
+        }
+        if time_line_idx >= lines.len() {
+            break
+        }
+        let .Some((start_ms, end_ms)) = parse_time_range(lines[time_line_idx]) else {
+            i += 1
+            continue
+        }
+        let text_buf = ""
+        let j = time_line_idx + 1
+        while j < lines.len() {
+            let tl = lines[j].trim()
+            if tl.is_empty() {
+                break
+            }
+            if !text_buf.is_empty() {
+                text_buf.push(" ")
+            }
+            text_buf.push(tl)
+            j += 1
+        }
+        let norm = normalize_subtitle_text(text_buf)
+        if !norm.is_empty() {
+            segments.push(SubtitleSegment {
+                id: cue_id
+                start_ms: start_ms
+                end_ms: end_ms
+                text: norm
+            })
+            next_id = cue_id + 1
+        }
+        i = j + 1
+    }
+
+    if segments.is_empty() {
+        fail SubtitleError { message: "SRT 中没有可解析的字幕条目" }
+    }
+    segments
+}
+
+pub fn parse_vtt(body: str) -> Vec<SubtitleSegment> fails { SubtitleError } {
+    let cleaned = normalize_newlines(strip_utf8_bom(body))
+    let lines = cleaned.split("\n")
+    let segments: Vec<SubtitleSegment> = []
+    let i: u64 = 0
+    let next_id: u64 = 1
+
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("WEBVTT") || line.starts_with("NOTE") || line.starts_with("STYLE") {
+            i += 1
+            continue
+        }
+        let time_idx = i
+        if parse_time_range(line) is .None {
+            if i + 1 < lines.len() && parse_time_range(lines[i + 1]) is .Some(_) {
+                time_idx = i + 1
+            } else {
+                i += 1
+                continue
+            }
+        }
+        let .Some((start_ms, end_ms)) = parse_time_range(lines[time_idx]) else {
+            i += 1
+            continue
+        }
+        let text_buf = ""
+        let j = time_idx + 1
+        while j < lines.len() {
+            let tl = lines[j].trim()
+            if tl.is_empty() {
+                break
+            }
+            if !text_buf.is_empty() {
+                text_buf.push(" ")
+            }
+            text_buf.push(tl)
+            j += 1
+        }
+        let norm = normalize_subtitle_text(text_buf)
+        if !norm.is_empty() {
+            segments.push(SubtitleSegment {
+                id: next_id
+                start_ms: start_ms
+                end_ms: end_ms
+                text: norm
+            })
+            next_id += 1
+        }
+        i = j + 1
+    }
+
+    if segments.is_empty() {
+        fail SubtitleError { message: "VTT 中没有可解析的字幕条目" }
+    }
+    segments
+}
+
+pub fn parse_whisper_json(body: str) -> Vec<SubtitleSegment> fails { SubtitleError } {
+    let root = std.json.Cursor.new(std.bytes.of_str(body).view_of())
+    let segments: Vec<SubtitleSegment> = []
+    let next_id: u64 = 1
+
+    let trans_opt = root.get_field("transcription") catch {
+        e => fail SubtitleError { message: "解析 Whisper JSON 失败: ${e.format()}" }
+    }
+    if trans_opt is .Some(arr) {
+        let a = arr
+        while true {
+            let elem_opt = a.next_elem() catch {
+                e => fail SubtitleError { message: "解析 Whisper transcription 数组失败: ${e.format()}" }
+            }
+            let .Some(item) = elem_opt else { break }
+            let raw_text = match item.get_field("text") catch { _ => .None } {
+                .Some(tc) => tc.as_str() catch { _ => "" }
+                .None => ""
+            }
+            let text = normalize_subtitle_text(raw_text)
+            if text.is_empty() {
+                continue
+            }
+            let start_ms: u64 = 0
+            let end_ms: u64 = 1
+            let off_opt = item.get_field("offsets") catch { _ => .None }
+            if off_opt is .Some(off) {
+                start_ms = match off.get_field("from") catch { _ => .None } {
+                    .Some(fc) => fc.as_u64() catch { _ => 0 }
+                    .None => 0
+                }
+                end_ms = match off.get_field("to") catch { _ => .None } {
+                    .Some(tc) => tc.as_u64() catch { _ => start_ms + 1 }
+                    .None => start_ms + 1
+                }
+            } else {
+                let ts_opt = item.get_field("timestamps") catch { _ => .None }
+                if ts_opt is .Some(ts) {
+                    let from_s = match ts.get_field("from") catch { _ => .None } {
+                        .Some(fc) => fc.as_str() catch { _ => "" }
+                        .None => ""
+                    }
+                    let to_s = match ts.get_field("to") catch { _ => .None } {
+                        .Some(tc) => tc.as_str() catch { _ => "" }
+                        .None => ""
+                    }
+                    start_ms = parse_timestamp_ms(from_s) ?? 0
+                    end_ms = parse_timestamp_ms(to_s) ?? (start_ms + 1)
+                }
+            }
+            let safe_end = if end_ms <= start_ms { start_ms + 1 } else { end_ms }
+            segments.push(SubtitleSegment {
+                id: next_id
+                start_ms: start_ms
+                end_ms: safe_end
+                text: text
+            })
+            next_id += 1
+        }
+    } else {
+        let segs_opt = root.get_field("segments") catch {
+            e => fail SubtitleError { message: "解析 Whisper JSON 失败: ${e.format()}" }
+        }
+        let .Some(arr) = segs_opt else {
+            fail SubtitleError { message: "Whisper JSON 缺少 transcription 或 segments 字段" }
+        }
+        let a = arr
+        while true {
+            let elem_opt = a.next_elem() catch {
+                e => fail SubtitleError { message: "解析 Whisper segments 数组失败: ${e.format()}" }
+            }
+            let .Some(item) = elem_opt else { break }
+            let raw_text = match item.get_field("text") catch { _ => .None } {
+                .Some(tc) => tc.as_str() catch { _ => "" }
+                .None => ""
+            }
+            let text = normalize_subtitle_text(raw_text)
+            if text.is_empty() {
+                continue
+            }
+            let start_sec = match item.get_field("start") catch { _ => .None } {
+                .Some(sc) => sc.as_f64() catch { _ => 0.0 }
+                .None => 0.0
+            }
+            let end_sec = match item.get_field("end") catch { _ => .None } {
+                .Some(ec) => ec.as_f64() catch { _ => start_sec + 0.001 }
+                .None => start_sec + 0.001
+            }
+            let start_ms = if start_sec < 0.0 { 0 } else { (start_sec * 1000.0).to_u64() }
+            let raw_end_ms = if end_sec < 0.0 { 1 } else { (end_sec * 1000.0).to_u64() }
+            let safe_end = if raw_end_ms <= start_ms { start_ms + 1 } else { raw_end_ms }
+            segments.push(SubtitleSegment {
+                id: next_id
+                start_ms: start_ms
+                end_ms: safe_end
+                text: text
+            })
+            next_id += 1
+        }
+    }
+
+    if segments.is_empty() {
+        fail SubtitleError { message: "Whisper JSON 中没有可导入的字幕条目" }
+    }
+    segments
+}
+
+fn find_translation(translations: [TranslatedSegment], id: u64) -> Option<str> {
+    for i in 0..translations.len() {
+        if translations[i].id == id {
+            return .Some(translations[i].text.clone())
+        }
+    }
+    .None
+}
+
+fn compose_cue_text(source: str, translated: Option<str>, mode: BilingualMode, line_break: str) -> str {
+    let src = normalize_subtitle_text(source)
+    match mode {
+        .SourceOnly => src
+        .TranslatedOnly => {
+            match translated {
+                .Some(t) if !t.trim().is_empty() => normalize_subtitle_text(t)
+                _ => src
+            }
+        }
+        .BilingualTranslatedFirst => {
+            match translated {
+                .Some(t) if !t.trim().is_empty() => {
+                    let tr = normalize_subtitle_text(t)
+                    if tr == src { tr } else { "$tr$line_break$src" }
+                }
+                _ => src
+            }
+        }
+        .BilingualSourceFirst => {
+            match translated {
+                .Some(t) if !t.trim().is_empty() => {
+                    let tr = normalize_subtitle_text(t)
+                    if tr == src { src } else { "$src$line_break$tr" }
+                }
+                _ => src
+            }
+        }
+    }
+}
+
+pub fn render_srt(segments: [SubtitleSegment], translations: [TranslatedSegment], mode: BilingualMode) -> str {
+    let out = ""
+    for i in 0..segments.len() {
+        let seg = segments[i]
+        let tr = find_translation(translations, seg.id)
+        let text = compose_cue_text(seg.text, tr, mode, "\n")
+        out.push("${seg.id}\n${format_srt_time(seg.start_ms)} --> ${format_srt_time(seg.end_ms)}\n$text\n\n")
+    }
+    out
+}
+
+pub fn render_vtt(segments: [SubtitleSegment], translations: [TranslatedSegment], mode: BilingualMode) -> str {
+    let out = "WEBVTT\n\n"
+    for i in 0..segments.len() {
+        let seg = segments[i]
+        let tr = find_translation(translations, seg.id)
+        let text = compose_cue_text(seg.text, tr, mode, "\n")
+        out.push("${format_vtt_time(seg.start_ms)} --> ${format_vtt_time(seg.end_ms)}\n$text\n\n")
+    }
+    out
+}
+
+pub fn render_ass(segments: [SubtitleSegment], translations: [TranslatedSegment], mode: BilingualMode) -> str {
+    let out = "[Script Info]\nTitle: Luma Subtitle Export\nScriptType: v4.00+\nWrapStyle: 0\nScaledBorderAndShadow: yes\nPlayResX: 1920\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Noto Sans CJK SC,52,&H00FFFFFF,&H000000FF,&H00121212,&H64000000,0,0,0,0,100,100,0,0,1,2.2,0.8,2,40,40,36,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    for i in 0..segments.len() {
+        let seg = segments[i]
+        let tr = find_translation(translations, seg.id)
+        let text = compose_cue_text(seg.text, tr, mode, "\\N")
+        out.push("Dialogue: 0,${format_ass_time(seg.start_ms)},${format_ass_time(seg.end_ms)},Default,,0,0,0,,$text\n")
+    }
+    out
+}
+
+pub fn render_subtitles(
+    segments: [SubtitleSegment],
+    translations: [TranslatedSegment],
+    fmt: ExportFormat,
+    mode: BilingualMode,
+) -> str {
+    match fmt {
+        .Srt => render_srt(segments, translations, mode)
+        .Vtt => render_vtt(segments, translations, mode)
+        .Ass => render_ass(segments, translations, mode)
+    }
+}
+
+pub fn collapse_repeated_vocalization(text: str) -> str {
+    let norm = normalize_subtitle_text(text)
+    let words = norm.split(" ")
+    if words.len() <= 4 {
+        return norm
+    }
+    let out = ""
+    let last_word = ""
+    let run_len: u64 = 0
+    for i in 0..words.len() {
+        let w = words[i]
+        if w == last_word && !w.is_empty() {
+            run_len += 1
+            if run_len <= 3 {
+                if !out.is_empty() { out.push(" ") }
+                out.push(w)
+            } else if run_len == 4 {
+                out.push("...")
+            }
+        } else {
+            last_word = w.clone()
+            run_len = 1
+            if !out.is_empty() { out.push(" ") }
+            out.push(w)
+        }
+    }
+    out
+}
+
+fn hex_nibble(n: u64) -> str {
+    match n & 15 {
+        0 => "0"
+        1 => "1"
+        2 => "2"
+        3 => "3"
+        4 => "4"
+        5 => "5"
+        6 => "6"
+        7 => "7"
+        8 => "8"
+        9 => "9"
+        10 => "a"
+        11 => "b"
+        12 => "c"
+        13 => "d"
+        14 => "e"
+        _ => "f"
+    }
+}
+
+@overflow(wrap)
+fn fnv1a_byte(h: u64, b: u8) -> u64 {
+    let x = h ^ b.to_u64()
+    x * 1099511628211
+}
+
+@overflow(wrap)
+fn fnv1a_u64(mut h: u64, v: u64) -> u64 {
+    for shift in 0..8 {
+        let byte_val = ((v >> (shift * 8)) & 255).to_u8()
+        h = fnv1a_byte(h, byte_val)
+    }
+    h
+}
+
+fn fnv1a_str(mut h: u64, s: str) -> u64 {
+    for i in 0..s.len() {
+        h = fnv1a_byte(h, s.byte(i))
+    }
+    fnv1a_byte(h, 255)
+}
+
+pub fn source_fingerprint(segments: [SubtitleSegment]) -> str {
+    let h: u64 = 14695981039346656037
+    h = fnv1a_u64(mut h, segments.len())
+    for i in 0..segments.len() {
+        let seg = segments[i]
+        h = fnv1a_u64(mut h, seg.id)
+        h = fnv1a_u64(mut h, seg.start_ms)
+        h = fnv1a_u64(mut h, seg.end_ms)
+        h = fnv1a_str(mut h, seg.text)
+    }
+    let hex = ""
+    let shift: u64 = 60
+    for _ in 0..16 {
+        hex.push(hex_nibble(h >> shift))
+        if shift >= 4 {
+            shift -= 4
+        }
+    }
+    hex
+}

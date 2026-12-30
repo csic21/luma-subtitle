@@ -1,0 +1,146 @@
+namespace luma_subtitle
+
+pub const DEFAULT_TRANSLATION_SHARD_SIZE: u64 = 40
+pub const MAX_TRANSLATION_SHARD_SIZE: u64 = 200
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Settings {
+    pub ffmpeg_path: str = "ffmpeg"
+    pub whisper_bin_path: str = "whisper-cli"
+    pub whisper_model_path: str = ""
+    pub whisper_language: str = "auto"
+    pub enable_vad: bool = true
+    pub vad_model_path: str = ""
+    pub base_url: str = "https://api.openai.com"
+    pub base_url_is_complete: bool = false
+    pub api_key: str = ""
+    pub model: str = "gpt-4o-mini"
+    pub temperature: f64 = 0.2
+    pub target_language: str = "简体中文"
+    pub translation_shard_size: u64 = 40
+    pub max_retries: u64 = 3
+    pub export_format: str = "srt"
+    pub bilingual_mode: str = "translated_only"
+}
+
+pub fn default_settings() -> Settings {
+    Settings {}
+}
+
+pub fn normalize_shard_size(n: u64) -> u64 {
+    if n == 0 {
+        DEFAULT_TRANSLATION_SHARD_SIZE
+    } else if n > MAX_TRANSLATION_SHARD_SIZE {
+        MAX_TRANSLATION_SHARD_SIZE
+    } else {
+        n
+    }
+}
+
+pub fn normalize_temperature(t: f64) -> f64 {
+    if t < 0.0 {
+        0.0
+    } else if t > 1.0 {
+        1.0
+    } else {
+        t
+    }
+}
+
+pub fn normalize_settings(s: Settings) -> Settings {
+    Settings {
+        ffmpeg_path: if s.ffmpeg_path.trim().is_empty() { "ffmpeg" } else { s.ffmpeg_path.trim().clone() }
+        whisper_bin_path: if s.whisper_bin_path.trim().is_empty() { "whisper-cli" } else { s.whisper_bin_path.trim().clone() }
+        whisper_model_path: s.whisper_model_path.trim().clone()
+        whisper_language: if s.whisper_language.trim().is_empty() { "auto" } else { s.whisper_language.trim().clone() }
+        enable_vad: s.enable_vad
+        vad_model_path: s.vad_model_path.trim().clone()
+        base_url: if s.base_url.trim().is_empty() { "https://api.openai.com" } else { s.base_url.trim().clone() }
+        base_url_is_complete: s.base_url_is_complete
+        api_key: s.api_key.trim().clone()
+        model: if s.model.trim().is_empty() { "gpt-4o-mini" } else { s.model.trim().clone() }
+        temperature: normalize_temperature(s.temperature)
+        target_language: if s.target_language.trim().is_empty() { "简体中文" } else { s.target_language.trim().clone() }
+        translation_shard_size: normalize_shard_size(s.translation_shard_size)
+        max_retries: if s.max_retries == 0 { 1 } else if s.max_retries > 10 { 10 } else { s.max_retries }
+        export_format: export_format_ext(export_format_from_str(s.export_format))
+        bilingual_mode: bilingual_mode_key(bilingual_mode_from_str(s.bilingual_mode))
+    }
+}
+
+pub fn strip_trailing_slashes(raw: str) -> str {
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) == '/' {
+        end -= 1
+    }
+    raw[0..end].clone()
+}
+
+pub fn chat_completions_url(base_url: str, is_complete: bool) -> str {
+    let trimmed = strip_trailing_slashes(base_url.trim())
+    if trimmed.is_empty() {
+        return "https://api.openai.com/v1/chat/completions"
+    }
+    if is_complete || trimmed.ends_with("/chat/completions") {
+        return trimmed
+    }
+    if trimmed.ends_with("/v1") {
+        "$trimmed/chat/completions"
+    } else {
+        "$trimmed/v1/chat/completions"
+    }
+}
+
+pub fn config_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("LUMA_SUBTITLE_CONFIG_DIR") is .Some(dir) {
+        return dir
+    }
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+        return "${strip_trailing_slashes(xdg)}/luma-subtitle"
+    }
+    if std.sys.Env.var_non_empty("APPDATA") is .Some(appdata) {
+        return "${strip_trailing_slashes(appdata)}/luma-subtitle"
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return "${strip_trailing_slashes(home)}/.config/luma-subtitle"
+    }
+    ".luma-subtitle"
+}
+
+pub fn settings_file_path() -> str needs { std.sys.Env } {
+    "${config_dir()}/settings.json"
+}
+
+pub fn parent_dir(path: str) -> Option<str> {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            if i == 0 {
+                return .Some("/")
+            }
+            return .Some(path[0..i].clone())
+        }
+    }
+    .None
+}
+
+pub fn load_settings(path: str) -> Settings needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { _ => false }
+    if !exists {
+        return default_settings()
+    }
+    let text = std.sys.Fs.read_text(path) catch { _ => return default_settings() }
+    let parsed = std.json.decode<Settings>(text) catch { _ => return default_settings() }
+    normalize_settings(parsed)
+}
+
+pub fn save_settings(path: str, s: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if parent_dir(path) is .Some(dir) {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    let normalized = normalize_settings(s)
+    let encoded = std.json.encode(normalized)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(encoded).view_of())?
+}
