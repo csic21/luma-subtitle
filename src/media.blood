@@ -1,0 +1,324 @@
+namespace luma_subtitle
+
+@derive(std.Eq, std.Show)
+pub struct MediaError {
+    pub message: str
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct WhisperModelPreset {
+    pub id: str
+    pub file_name: str
+    pub size_mib: u64
+    pub url: str
+    pub description: str
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ReleaseAsset {
+    pub tag: str
+    pub name: str
+    pub download_url: str
+}
+
+pub fn whisper_model_presets() -> Vec<WhisperModelPreset> {
+    [
+        WhisperModelPreset {
+            id: "tiny"
+            file_name: "ggml-tiny.bin"
+            size_mib: 75
+            url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.bin"
+            description: "最快，适合快速试跑与低配 CPU"
+        }
+        WhisperModelPreset {
+            id: "base"
+            file_name: "ggml-base.bin"
+            size_mib: 142
+            url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin"
+            description: "轻量均衡，常见清晰人声表现稳定"
+        }
+        WhisperModelPreset {
+            id: "small"
+            file_name: "ggml-small.bin"
+            size_mib: 466
+            url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small.bin"
+            description: "多语种识别准确率明显提升"
+        }
+        WhisperModelPreset {
+            id: "large-v3-turbo-q5_0"
+            file_name: "ggml-large-v3-turbo-q5_0.bin"
+            size_mib: 547
+            url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin"
+            description: "推荐：高准确率与速度的最佳平衡"
+        }
+        WhisperModelPreset {
+            id: "large-v3-q5_0"
+            file_name: "ggml-large-v3-q5_0.bin"
+            size_mib: 1031
+            url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-q5_0.bin"
+            description: "最高质量，适合复杂口音与影视长视频"
+        }
+        WhisperModelPreset {
+            id: "silero-vad-v6.2.0"
+            file_name: "ggml-silero-v6.2.0.bin"
+            size_mib: 2
+            url: "https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v6.2.0.bin"
+            description: "Silero VAD 语音活动检测模型，显著减少静音幻觉"
+        }
+    ]
+}
+
+pub fn find_model_preset(preset_id: str) -> Option<WhisperModelPreset> {
+    let presets = whisper_model_presets()
+    let needle = preset_id.trim().lower()
+    for i in 0..presets.len() {
+        if presets[i].id == needle {
+            return .Some(presets[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn ffmpeg_extract_wav_cmd(ffmpeg_bin: str, input_media: str, output_wav: str) -> std.sys.Command {
+    let bin = if ffmpeg_bin.trim().is_empty() { "ffmpeg" } else { ffmpeg_bin.trim().clone() }
+    std.sys.Command {
+        program: bin
+        args: ["-y", "-i", input_media.clone(), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", output_wav.clone()]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+    }
+}
+
+pub fn whisper_transcribe_cmd(
+    whisper_bin: str,
+    model_path: str,
+    wav_path: str,
+    output_prefix: str,
+    language: str,
+    enable_vad: bool,
+    vad_model_path: str,
+) -> std.sys.Command {
+    let bin = if whisper_bin.trim().is_empty() { "whisper-cli" } else { whisper_bin.trim().clone() }
+    let lang = if language.trim().is_empty() { "auto" } else { language.trim().clone() }
+    let args: Vec<str> = [
+        "-m", model_path.clone(),
+        "-f", wav_path.clone(),
+        "-l", lang,
+        "-oj",
+        "-of", output_prefix.clone(),
+    ]
+    if enable_vad && !vad_model_path.trim().is_empty() {
+        args.push("--vad")
+        args.push("--vad-model")
+        args.push(vad_model_path.trim().clone())
+    }
+    std.sys.Command {
+        program: bin
+        args: args
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+    }
+}
+
+pub fn whisper_windows_x64_candidates(prefer_cuda: bool) -> Vec<str> {
+    if prefer_cuda {
+        [
+            "whisper-cublas-12.4.0-bin-x64.zip",
+            "whisper-cublas-11.8.0-bin-x64.zip",
+            "whisper-blas-bin-x64.zip",
+            "whisper-bin-x64.zip",
+        ]
+    } else {
+        [
+            "whisper-blas-bin-x64.zip",
+            "whisper-bin-x64.zip",
+        ]
+    }
+}
+
+fn pick_asset_from_release(release: std.json.Cursor, tag: str, candidates: [str]) -> Option<ReleaseAsset> {
+    let assets_opt = release.get_field("assets") catch { _ => .None }
+    let .Some(assets_cur) = assets_opt else { return .None }
+    let found_names: Vec<str> = []
+    let found_urls: Vec<str> = []
+    let a = assets_cur
+    while true {
+        let elem_opt = a.next_elem() catch { _ => .None }
+        let .Some(item) = elem_opt else { break }
+        let name = match item.get_field("name") catch { _ => .None } {
+            .Some(nc) => nc.as_str() catch { _ => "" }
+            .None => ""
+        }
+        let url = match item.get_field("browser_download_url") catch { _ => .None } {
+            .Some(uc) => uc.as_str() catch { _ => "" }
+            .None => ""
+        }
+        if !name.is_empty() && !url.is_empty() {
+            found_names.push(name)
+            found_urls.push(url)
+        }
+    }
+    if found_names.is_empty() {
+        return .None
+    }
+    // Exact priority match first
+    for c in 0..candidates.len() {
+        let want = candidates[c]
+        for i in 0..found_names.len() {
+            if found_names[i] == want {
+                return .Some(ReleaseAsset {
+                    tag: tag.clone()
+                    name: found_names[i].clone()
+                    download_url: found_urls[i].clone()
+                })
+            }
+        }
+    }
+    // Fallback: any Windows x64 whisper zip in a recent nightly release
+    for i in 0..found_names.len() {
+        let lower = found_names[i].lower()
+        if lower.starts_with("whisper-") && lower.contains("x64") && lower.ends_with(".zip") {
+            return .Some(ReleaseAsset {
+                tag: tag.clone()
+                name: found_names[i].clone()
+                download_url: found_urls[i].clone()
+            })
+        }
+    }
+    .None
+}
+
+/// Selects the newest whisper.cpp release that actually contains a Windows x64 asset.
+/// Releases without assets (e.g. formal tags like v1.9.4) are skipped so nightly builds
+/// with Windows x64 binaries are picked automatically.
+pub fn select_whisper_windows_x64_asset(releases_json: str, prefer_cuda: bool) -> Option<ReleaseAsset> {
+    let candidates = whisper_windows_x64_candidates(prefer_cuda)
+    let root = std.json.Cursor.new(std.bytes.of_str(releases_json).view_of())
+    while true {
+        let elem_opt = root.next_elem() catch { _ => .None }
+        let .Some(rel) = elem_opt else { break }
+        let is_draft = match rel.get_field("draft") catch { _ => .None } {
+            .Some(dc) => dc.as_bool() catch { _ => false }
+            .None => false
+        }
+        if is_draft {
+            continue
+        }
+        let tag = match rel.get_field("tag_name") catch { _ => .None } {
+            .Some(tc) => tc.as_str() catch { _ => "" }
+            .None => ""
+        }
+        if pick_asset_from_release(rel, tag, candidates) is .Some(asset) {
+            return .Some(asset)
+        }
+    }
+    .None
+}
+
+pub fn curl_download_cmd(url: str, dest_path: str) -> std.sys.Command {
+    std.sys.Command {
+        program: "curl"
+        args: ["-fsSL", "--retry", "3", "-o", dest_path.clone(), url.clone()]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+    }
+}
+
+pub fn download_file_via_curl(url: str, dest_path: str) needs { std.sys.Process, std.sys.Fs } fails { MediaError } {
+    if parent_dir(dest_path) is .Some(dir) {
+        std.sys.Fs.make_dir_all(dir) catch {
+            e => fail MediaError { message: "创建下载目录失败: $e" }
+        }
+    }
+    let cmd = curl_download_cmd(url, dest_path)
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail MediaError { message: "启动 curl 下载失败: $e" }
+    }
+    match out.status {
+        .Code(0) => ()
+        _ => fail MediaError { message: "curl 下载失败: ${out.stderr.trim()}" }
+    }
+}
+
+pub fn fetch_whisper_windows_x64_release(prefer_cuda: bool) -> ReleaseAsset needs { std.sys.Process } fails { MediaError } {
+    let cmd = std.sys.Command {
+        program: "curl"
+        args: [
+            "-fsSL",
+            "-H", "Accept: application/vnd.github+json",
+            "-H", "User-Agent: luma-subtitle-blood/2.0",
+            "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=20",
+        ]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 30000000000
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail MediaError { message: "请求 GitHub Releases API 失败: $e" }
+    }
+    match out.status {
+        .Code(0) => ()
+        _ => fail MediaError { message: "获取 whisper.cpp 发布列表失败: ${out.stderr.trim()}" }
+    }
+    let .Some(asset) = select_whisper_windows_x64_asset(out.stdout, prefer_cuda) else {
+        fail MediaError { message: "最近 20 个 whisper.cpp 发布中未找到 Windows x64 压缩包" }
+    }
+    asset
+}
+
+pub fn extract_audio_wav(ffmpeg_bin: str, input_media: str, output_wav: str) needs { std.sys.Process, std.sys.Fs } fails { MediaError } {
+    if parent_dir(output_wav) is .Some(dir) {
+        std.sys.Fs.make_dir_all(dir) catch {
+            e => fail MediaError { message: "创建音频临时目录失败: $e" }
+        }
+    }
+    let cmd = ffmpeg_extract_wav_cmd(ffmpeg_bin, input_media, output_wav)
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail MediaError { message: "执行 ffmpeg 失败: $e" }
+    }
+    match out.status {
+        .Code(0) => ()
+        _ => fail MediaError { message: "ffmpeg 提取 16kHz 单声道音频失败: ${out.stderr.trim()}" }
+    }
+}
+
+pub fn transcribe_wav_with_whisper(
+    settings: Settings,
+    wav_path: str,
+    output_prefix: str,
+) -> Vec<SubtitleSegment> needs { std.sys.Process, std.sys.Fs } fails { MediaError } {
+    if settings.whisper_model_path.trim().is_empty() {
+        fail MediaError { message: "尚未配置 Whisper 模型路径（ggml-*.bin）" }
+    }
+    let cmd = whisper_transcribe_cmd(
+        settings.whisper_bin_path,
+        settings.whisper_model_path,
+        wav_path,
+        output_prefix,
+        settings.whisper_language,
+        settings.enable_vad,
+        settings.vad_model_path,
+    )
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail MediaError { message: "启动 whisper-cli 失败: $e" }
+    }
+    match out.status {
+        .Code(0) => ()
+        _ => fail MediaError { message: "whisper-cli 转写失败: ${out.stderr.trim()}" }
+    }
+    let json_path = "$output_prefix.json"
+    let raw = std.sys.Fs.read_text(json_path) catch {
+        std.sys.IoError { .. } => fail MediaError { message: "读取 Whisper 输出 JSON 失败 ($json_path)" }
+        std.Malformed { .. } => fail MediaError { message: "Whisper 输出 JSON 不是有效 UTF-8 ($json_path)" }
+    }
+    parse_whisper_json(raw) catch {
+        e => fail MediaError { message: e.message }
+    }
+}

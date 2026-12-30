@@ -1,0 +1,301 @@
+namespace luma_subtitle
+
+test "srt parse with bom crlf and multiline cues" {
+    let raw = "\u{feff}1\r\n00:00:01,250 --> 00:00:04,500\r\nHello\r\nworld!\r\n\r\n2\r\n00:01:02,000 --> 00:01:05,125\r\nSecond line\r\n"
+    let segs = parse_srt(raw)?
+    assert segs.len() == 2
+    assert segs[0].id == 1
+    assert segs[0].start_ms == 1250
+    assert segs[0].end_ms == 4500
+    assert segs[0].text == "Hello world!"
+    assert segs[1].id == 2
+    assert segs[1].start_ms == 62000
+    assert segs[1].end_ms == 65125
+}
+
+test "vtt parse and srt vtt ass bilingual rendering" {
+    let vtt = "WEBVTT\n\n00:00:01.500 --> 00:00:03.250 align:start\nGood morning\n\n00:00:04.000 --> 00:00:06.000\nSee you soon\n"
+    let segs = parse_vtt(vtt)?
+    assert segs.len() == 2
+    assert segs[0].text == "Good morning"
+    let tr: Vec<TranslatedSegment> = [
+        TranslatedSegment { id: 1, text: "早上好" }
+        TranslatedSegment { id: 2, text: "回头见" }
+    ]
+    let srt_bi = render_srt(segs, tr, .BilingualTranslatedFirst)
+    assert srt_bi.contains("00:00:01,500 --> 00:00:03,250\n早上好\nGood morning")
+    let vtt_out = render_vtt(segs, tr, .TranslatedOnly)
+    assert vtt_out.starts_with("WEBVTT")
+    assert vtt_out.contains("00:00:01.500 --> 00:00:03.250\n早上好")
+    let ass_out = render_ass(segs, tr, .BilingualSourceFirst)
+    assert ass_out.contains("[Events]")
+    assert ass_out.contains("Dialogue: 0,0:00:01.50,0:00:03.25,Default,,0,0,0,,Good morning\\N早上好")
+}
+
+test "whisper json parses both transcription and segments formats" {
+    let whisper_cpp_json = "{\"transcription\":[{\"offsets\":{\"from\":500,\"to\":2400},\"text\":\"  Welcome home  \"},{\"timestamps\":{\"from\":\"00:00:03,000\",\"to\":\"00:00:05,500\"},\"text\":\"Next cue\"}]}"
+    let segs1 = parse_whisper_json(whisper_cpp_json)?
+    assert segs1.len() == 2
+    assert segs1[0].start_ms == 500
+    assert segs1[0].end_ms == 2400
+    assert segs1[0].text == "Welcome home"
+    assert segs1[1].start_ms == 3000
+    assert segs1[1].end_ms == 5500
+
+    let generic_json = "{\"segments\":[{\"start\":1.25,\"end\":3.75,\"text\":\"Segment style\"}]}"
+    let segs2 = parse_whisper_json(generic_json)?
+    assert segs2.len() == 1
+    assert segs2[0].start_ms == 1250
+    assert segs2[0].end_ms == 3750
+    assert segs2[0].text == "Segment style"
+}
+
+test "vocalization collapse and deterministic fingerprint" {
+    assert collapse_repeated_vocalization("ah ah ah ah ah ah okay") == "ah ah ah... okay"
+    let segs: Vec<SubtitleSegment> = [
+        SubtitleSegment { id: 1, start_ms: 0, end_ms: 1000, text: "Hello" }
+    ]
+    let fp1 = source_fingerprint(segs)
+    let fp2 = source_fingerprint(segs)
+    assert fp1.len() == 16
+    assert fp1 == fp2
+}
+
+test "settings url normalization and memfs json persistence" {
+    assert chat_completions_url("https://api.openai.com/", false) == "https://api.openai.com/v1/chat/completions"
+    assert chat_completions_url("http://127.0.0.1:11434/v1/", false) == "http://127.0.0.1:11434/v1/chat/completions"
+    assert chat_completions_url("https://custom.example/api/chat", true) == "https://custom.example/api/chat"
+    provide { std.sys.MemFs } {
+        let path = "/cfg/luma-subtitle/settings.json"
+        let custom = Settings {
+            base_url: "http://127.0.0.1:11434"
+            model: "qwen2.5:14b"
+            target_language: "繁体中文"
+            translation_shard_size: 25
+            export_format: "ass"
+            bilingual_mode: "bilingual_translated_first"
+        }
+        save_settings(path, custom)?
+        let reloaded = load_settings(path)
+        assert reloaded.base_url == "http://127.0.0.1:11434"
+        assert reloaded.model == "qwen2.5:14b"
+        assert reloaded.target_language == "繁体中文"
+        assert reloaded.translation_shard_size == 25
+        assert reloaded.export_format == "ass"
+        assert reloaded.bilingual_mode == "bilingual_translated_first"
+    }
+}
+
+test "ffmpeg and whisper command builders" {
+    let ff = ffmpeg_extract_wav_cmd("/usr/bin/ffmpeg", "/in/video.mp4", "/tmp/out.wav")
+    assert ff.program == "/usr/bin/ffmpeg"
+    assert ff.args.len() == 11
+    assert ff.args[6] == "-ar"
+    assert ff.args[7] == "16000"
+    assert ff.args[9] == "pcm_s16le"
+
+    let w_no_vad = whisper_transcribe_cmd("whisper-cli", "/m/ggml-base.bin", "/tmp/out.wav", "/tmp/out", "ja", true, "")
+    assert w_no_vad.args.len() == 9
+    let w_vad = whisper_transcribe_cmd("whisper-cli", "/m/ggml-base.bin", "/tmp/out.wav", "/tmp/out", "ja", true, "/m/silero.bin")
+    assert w_vad.args.len() == 12
+    assert w_vad.args[9] == "--vad"
+    assert w_vad.args[10] == "--vad-model"
+    assert w_vad.args[11] == "/m/silero.bin"
+}
+
+test "whisper windows x64 picker skips empty v1.9.4 and picks nightly asset" {
+    let releases_json = "[{\"tag_name\":\"v1.9.4\",\"draft\":false,\"assets\":[]},{\"tag_name\":\"nightly-2026-10-01\",\"draft\":false,\"assets\":[{\"name\":\"whisper-bin-x64.zip\",\"browser_download_url\":\"https://github.com/ggml-org/whisper.cpp/releases/download/nightly-2026-10-01/whisper-bin-x64.zip\"},{\"name\":\"whisper-cublas-12.4.0-bin-x64.zip\",\"browser_download_url\":\"https://github.com/ggml-org/whisper.cpp/releases/download/nightly-2026-10-01/whisper-cublas-12.4.0-bin-x64.zip\"}]}]"
+    let cuda_pick = select_whisper_windows_x64_asset(releases_json, true)
+    assert cuda_pick is .Some(a) && a.tag == "nightly-2026-10-01" && a.name == "whisper-cublas-12.4.0-bin-x64.zip"
+    let cpu_pick = select_whisper_windows_x64_asset(releases_json, false)
+    assert cpu_pick is .Some(b) && b.tag == "nightly-2026-10-01" && b.name == "whisper-bin-x64.zip"
+}
+
+test "translation prompt controls and response parser strip think tags" {
+    let segs: Vec<SubtitleSegment> = [
+        SubtitleSegment { id: 1, start_ms: 0, end_ms: 1000, text: "Hello" }
+        SubtitleSegment { id: 2, start_ms: 1000, end_ms: 2000, text: "Bye" }
+    ]
+    let qwen_cfg = Settings { model: "qwen3-14b", base_url: "https://dashscope.aliyuncs.com/compatible-mode" }
+    let qwen_req = build_chat_request_json(qwen_cfg, segs, 1, 1)
+    assert qwen_req.contains("\"enable_thinking\":false")
+
+    let ds_cfg = Settings { model: "deepseek-chat", base_url: "https://api.deepseek.com" }
+    let ds_req = build_chat_request_json(ds_cfg, segs, 1, 1)
+    assert ds_req.contains("\"thinking\":{\"type\":\"disabled\"}")
+
+    let raw_resp = "{\"choices\":[{\"message\":{\"content\":\"<think>reasoning</think>```json\\n{\\\"items\\\":[{\\\"id\\\":1,\\\"text\\\":\\\"你好\\\"},{\\\"id\\\":2,\\\"text\\\":\\\"再见\\\"}]}\\n```\"}}]}"
+    let parsed = parse_translation_response(raw_resp, [1, 2])?
+    assert parsed.len() == 2
+    assert parsed[0].text == "你好"
+    assert parsed[1].text == "再见"
+}
+
+// Mock transport that succeeds on shard 1 (id 1..2) and fails on shard 2 (id 3..4)
+layer FailSecondShardTransport: HttpTransport {
+    fn post_json(_url: str, _api_key: str, body_json: str) -> str fails { TranslateError } {
+        if body_json.contains("First line") {
+            "{\"choices\":[{\"message\":{\"content\":\"{\\\"items\\\":[{\\\"id\\\":1,\\\"text\\\":\\\"第一句\\\"},{\\\"id\\\":2,\\\"text\\\":\\\"第二句\\\"}]}\"}}]}"
+        } else {
+            fail TranslateError { message: "simulated Ollama connection drop on shard 2" }
+        }
+    }
+}
+
+// Mock transport that completes the remaining shard on resume
+layer CompleteRemainingTransport: HttpTransport {
+    fn post_json(_url: str, _api_key: str, body_json: str) -> str fails { TranslateError } {
+        // Must NOT re-send already checkpointed shard 1!
+        if body_json.contains("First line") {
+            fail TranslateError { message: "bug: already-translated shard 1 was re-sent on resume!" }
+        }
+        "{\"choices\":[{\"message\":{\"content\":\"{\\\"items\\\":[{\\\"id\\\":3,\\\"text\\\":\\\"第三句\\\"},{\\\"id\\\":4,\\\"text\\\":\\\"第四句\\\"}]}\"}}]}"
+    }
+}
+
+test "translation chunking saves checkpoint and resumes cleanly from failure" {
+    let segs: Vec<SubtitleSegment> = [
+        SubtitleSegment { id: 1, start_ms: 0, end_ms: 1000, text: "First line" }
+        SubtitleSegment { id: 2, start_ms: 1000, end_ms: 2000, text: "Second line" }
+        SubtitleSegment { id: 3, start_ms: 2000, end_ms: 3000, text: "Third line" }
+        SubtitleSegment { id: 4, start_ms: 3000, end_ms: 4000, text: "Fourth line" }
+    ]
+    let cfg = Settings { translation_shard_size: 2, max_retries: 2, target_language: "简体中文" }
+    let cp_path = "/work/translation-checkpoint.json"
+
+    provide { std.sys.MemFs } {
+        // Run 1: shard 1 succeeds, shard 2 fails
+        provide { FailSecondShardTransport } {
+            let first = translate_with_resume(segs, cfg, cp_path)
+            assert !first.completed
+            assert first.completed_segments == 2
+            assert first.resumed_from_checkpoint == 0
+            assert first.error_message is .Some(_)
+        }
+        // Run 2 (resume / 续翻): skips shard 1 from checkpoint, translates shard 2 only
+        provide { CompleteRemainingTransport } {
+            let resumed = translate_with_resume(segs, cfg, cp_path)
+            assert resumed.completed
+            assert resumed.resumed_from_checkpoint == 2
+            assert resumed.completed_segments == 4
+            assert resumed.translations.len() == 4
+            assert resumed.translations[0].text == "第一句"
+            assert resumed.translations[3].text == "第四句"
+        }
+    }
+}
+
+test "desktop ui state handles file picker import cue edit and export with Host.Memory" {
+    provide { std.sys.MemFs, std.sys.Process.Test, ui.desktop.Host.Memory, CompleteRemainingTransport, MockUpdateTransport } {
+        let srt_path = "/media/demo.srt"
+        let out_path = "/media/demo.ass"
+        std.sys.Fs.make_dir_all("/media")?
+        let sample_srt = "1\n00:00:00,500 --> 00:00:02,000\nHello Blood\n\n"
+        std.sys.Fs.write_atomic(srt_path, std.bytes.of_str(sample_srt).view_of())?
+
+        let state = AppState { settings_path: "/cfg/settings.json" }
+        sync_fields_from_settings(mut state)
+
+        // Simulate native open-file dialog returning /media/demo.srt
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([srt_path.clone()]))
+        handle_msg(mut state, Msg.ImportSubtitleFile)
+        assert state.tasks.len() == 1
+        assert state.tasks[0].segments.len() == 1
+        assert state.tasks[0].segments[0].text == "Hello Blood"
+
+        // Edit cue #1 translation and switch to ASS + bilingual
+        state.cue_edit_field.set("你好 Blood")
+        handle_msg(mut state, Msg.ApplyCueEdit)
+        handle_msg(mut state, Msg.SetExportFormat(2))
+        handle_msg(mut state, Msg.SetBilingualMode(2))
+
+        // Simulate native save-file dialog returning /media/demo.ass
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(out_path.clone()))
+        handle_msg(mut state, Msg.ExportSubtitles)
+
+        let exported = std.sys.Fs.read_text(out_path)?
+        assert exported.contains("[Events]")
+        assert exported.contains("你好 Blood\\NHello Blood")
+    }
+}
+
+layer MockUpdateTransport: UpdateTransport needs { std.sys.Fs } {
+    fn fetch_text(_url: str) -> str fails { UpdateError } {
+        let payload = "luma-binary-v2.1.0-payload"
+        let good_sha = sha256_hex_of_bytes(std.bytes.of_str(payload).view_of())
+        "{\"version\":\"2.1.0\",\"tag\":\"v2.1.0\",\"notes\":\"Bug fixes and faster Blood startup\",\"assets\":{\"macos-arm64\":{\"name\":\"luma-subtitle-v2.1.0-macos-arm64.tar.gz\",\"url\":\"https://example.invalid/macos.tar.gz\",\"sha256\":\"$good_sha\"},\"linux-x86_64\":{\"name\":\"luma-subtitle-v2.1.0-linux-x86_64.tar.gz\",\"url\":\"https://example.invalid/linux.tar.gz\",\"sha256\":\"$good_sha\"},\"windows-x86_64\":{\"name\":\"luma-subtitle-v2.1.0-windows-x86_64.zip\",\"url\":\"https://example.invalid/win.zip\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}}}"
+    }
+
+    fn download_file(_url: str, dest_path: str) fails { UpdateError } {
+        if parent_dir(dest_path) is .Some(dir) {
+            std.sys.Fs.make_dir_all(dir) catch {
+                e => fail UpdateError { message: "mkdir failed: $e" }
+            }
+        }
+        let payload = "luma-binary-v2.1.0-payload"
+        std.sys.Fs.write_atomic(dest_path, std.bytes.of_str(payload).view_of()) catch {
+            e => fail UpdateError { message: "write failed: $e" }
+        }
+    }
+}
+
+test "semver comparison handles v prefix and major minor patch ordering" {
+    assert is_newer_version("2.0.0", "2.0.1")
+    assert is_newer_version("v2.0.0", "v2.1.0")
+    assert is_newer_version("2.0.9", "3.0.0")
+    assert !is_newer_version("2.0.0", "2.0.0")
+    assert !is_newer_version("v2.1.0", "2.0.9")
+    assert !is_newer_version("invalid", "2.0.1")
+}
+
+test "update manifest parser and platform asset selection" {
+    let raw = "{\"version\":\"2.0.0\",\"tag\":\"v2.0.0\",\"notes\":\"First Blood release\",\"assets\":{\"macos-arm64\":{\"name\":\"luma-subtitle-v2.0.0-macos-arm64.tar.gz\",\"url\":\"https://example.com/mac.tar.gz\",\"sha256\":\"AABBCC\"},\"linux-x86_64\":{\"name\":\"luma-subtitle-v2.0.0-linux-x86_64.tar.gz\",\"url\":\"https://example.com/linux.tar.gz\",\"sha256\":\"DDEEFF\"},\"windows-x86_64\":{\"name\":\"luma-subtitle-v2.0.0-windows-x86_64.zip\",\"url\":\"https://example.com/win.zip\",\"sha256\":\"112233\"}}}"
+    let m = parse_update_manifest(raw)?
+    assert m.version == "2.0.0"
+    assert m.tag == "v2.0.0"
+    assert m.notes == "First Blood release"
+    let .Some(mac) = select_update_asset(m, "macos-arm64") else { assert false; return }
+    assert mac.name == "luma-subtitle-v2.0.0-macos-arm64.tar.gz"
+    assert mac.sha256 == "aabbcc"
+    let .Some(lin) = select_update_asset(m, "linux-x86_64") else { assert false; return }
+    assert lin.sha256 == "ddeeff"
+    let .Some(win) = select_update_asset(m, "windows-x86_64") else { assert false; return }
+    assert win.sha256 == "112233"
+    assert select_update_asset(m, "freebsd-x64") is .None
+}
+
+test "mock update check download and sha256 verification flow" {
+    provide { std.sys.MemFs, MockUpdateTransport } {
+        let res = check_for_update_with_platform(UPDATE_MANIFEST_URL, "2.0.0", "linux-x86_64")?
+        assert res.has_update
+        assert res.latest_version == "2.1.0"
+        assert res.tag == "v2.1.0"
+        let .Some(good_asset) = res.asset else { assert false; return }
+        let saved = download_and_verify_update(good_asset, "/updates/luma.tar.gz")?
+        assert saved == "/updates/luma.tar.gz"
+        assert std.sys.Fs.exists("/updates/luma.tar.gz")?
+
+        // Windows asset in MockUpdateTransport has an intentionally mismatched SHA-256
+        let bad_res = check_for_update_with_platform(UPDATE_MANIFEST_URL, "2.0.0", "windows-x86_64")?
+        let .Some(bad_asset) = bad_res.asset else { assert false; return }
+        let failed = try {
+            let _ = download_and_verify_update(bad_asset, "/updates/bad.zip")?
+            false
+        } catch {
+            _ => true
+        }
+        assert failed
+        assert !(std.sys.Fs.exists("/updates/bad.zip") catch { _ => false })
+    }
+}
+
+test "desktop ui CheckForUpdate updates state and banner" {
+    provide { std.sys.MemFs, std.sys.Process.Test, ui.desktop.Host.Memory, CompleteRemainingTransport, MockUpdateTransport } {
+        let state = AppState { settings_path: "/cfg/settings.json" }
+        handle_msg(mut state, Msg.CheckForUpdate)
+        assert state.update_has_new
+        assert state.update_status.contains("v2.1.0")
+        assert state.update_notes == "Bug fixes and faster Blood startup"
+        assert state.update_asset is .Some(_)
+    }
+}

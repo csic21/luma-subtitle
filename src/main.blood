@@ -1,0 +1,230 @@
+namespace luma_subtitle
+
+fn print_help() needs { std.sys.Stdio } {
+    let text = "Luma Subtitle $APP_VERSION (Blood Native Desktop + CLI)\n\n用法:\n  luma_subtitle                        启动原生桌面 GUI (pkg/ui，零 Tauri / 零 WebView)\n  luma_subtitle --gui                  启动原生桌面 GUI\n  luma_subtitle help | --help          显示帮助\n  luma_subtitle version                显示版本信息\n  luma_subtitle models                 列出 Whisper 模型与 Silero VAD 预设\n  luma_subtitle settings show          显示当前 JSON 配置\n  luma_subtitle settings init          生成默认配置文件\n  luma_subtitle convert <in> <out>     转换字幕格式 (SRT / VTT / Whisper JSON -> SRT / VTT / ASS)\n  luma_subtitle transcribe <media> [out.srt]   提取音频并使用 whisper-cli 本地转写\n  luma_subtitle translate <in.srt> [out.srt]   调用 OpenAI 兼容接口翻译（自动断点续翻）\n  luma_subtitle run <media> [out.srt]          执行完整流程：提取音频 -> 转写 -> 翻译(含续翻)\n  luma_subtitle update check                   检查 GitHub Release 新版本 (update.json)\n  luma_subtitle update download <platform> <dest>  下载并校验 SHA-256 更新包\n"
+    std.sys.Stdio.write_out(text) catch { _ => () }
+}
+
+fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, HttpTransport, UpdateTransport } {
+    let cmd = args[0]
+    match cmd {
+        "help" | "-h" | "--help" => {
+            print_help()
+            0
+        }
+        "version" | "-V" | "--version" => {
+            std.sys.Stdio.write_out("luma_subtitle $APP_VERSION (Blood v0.0.27)\n") catch { _ => () }
+            0
+        }
+        "models" => {
+            let presets = whisper_model_presets()
+            for i in 0..presets.len() {
+                let p = presets[i]
+                std.sys.Stdio.write_out("${p.id}  (${p.size_mib} MiB)  ${p.file_name}\n  ${p.url}\n") catch { _ => () }
+            }
+            0
+        }
+        "settings" => {
+            let sub = if args.len() > 1 { args[1] } else { "show" }
+            let path = settings_file_path()
+            if sub == "init" {
+                let s = default_settings()
+                save_settings(path, s) catch {
+                    e => {
+                        std.sys.Stdio.write_err_bytes("保存默认配置失败: $e\n") catch { _ => () }
+                        return 1
+                    }
+                }
+                std.sys.Stdio.write_out("已初始化配置文件: $path\n") catch { _ => () }
+                0
+            } else {
+                let s = load_settings(path)
+                let encoded = std.json.encode(s)
+                std.sys.Stdio.write_out("# $path\n$encoded\n") catch { _ => () }
+                0
+            }
+        }
+        "convert" => {
+            if args.len() < 3 {
+                std.sys.Stdio.write_err_bytes("用法: luma_subtitle convert <input.srt|vtt|json> <output.srt|vtt|ass>\n") catch { _ => () }
+                return 2
+            }
+            let in_path = args[1]
+            let out_path = args[2]
+            let raw = std.sys.Fs.read_text(in_path) catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.write_err_bytes("读取输入文件失败: $in_path\n") catch { _ => () }; return 1 }
+                std.Malformed { .. } => { std.sys.Stdio.write_err_bytes("输入文件不是有效 UTF-8: $in_path\n") catch { _ => () }; return 1 }
+            }
+            let lower_in = in_path.lower()
+            let segs = try {
+                if lower_in.ends_with(".vtt") {
+                    parse_vtt(raw)?
+                } else if lower_in.ends_with(".json") {
+                    parse_whisper_json(raw)?
+                } else {
+                    parse_srt(raw)?
+                }
+            } catch {
+                e => { std.sys.Stdio.write_err_bytes("解析字幕失败: ${e.message}\n") catch { _ => () }; return 1 }
+            }
+            let lower_out = out_path.lower()
+            let fmt: ExportFormat = if lower_out.ends_with(".vtt") { .Vtt } else if lower_out.ends_with(".ass") { .Ass } else { .Srt }
+            let empty_tr: Vec<TranslatedSegment> = []
+            let rendered = render_subtitles(segs, empty_tr, fmt, .SourceOnly)
+            std.sys.Fs.write_atomic(out_path, std.bytes.of_str(rendered).view_of()) catch {
+                e => { std.sys.Stdio.write_err_bytes("写出字幕失败: $e\n") catch { _ => () }; return 1 }
+            }
+            std.sys.Stdio.write_out("已转换 ${segs.len()} 条字幕 -> $out_path\n") catch { _ => () }
+            0
+        }
+        "transcribe" => {
+            if args.len() < 2 {
+                std.sys.Stdio.write_err_bytes("用法: luma_subtitle transcribe <media_file> [output.srt]\n") catch { _ => () }
+                return 2
+            }
+            let media = args[1]
+            let out_path = if args.len() > 2 { args[2] } else { "$media.srt" }
+            let settings = load_settings(settings_file_path())
+            let work_dir = "${parent_dir(media) ?? "."}/.luma-cli-work"
+            let wav_path = "$work_dir/audio_16k.wav"
+            let prefix = "$work_dir/whisper"
+            extract_audio_wav(settings.ffmpeg_path, media, wav_path) catch {
+                e => { std.sys.Stdio.write_err_bytes("${e.message}\n") catch { _ => () }; return 1 }
+            }
+            let segs = transcribe_wav_with_whisper(settings, wav_path, prefix) catch {
+                e => { std.sys.Stdio.write_err_bytes("${e.message}\n") catch { _ => () }; return 1 }
+            }
+            let empty_tr: Vec<TranslatedSegment> = []
+            let srt = render_srt(segs, empty_tr, .SourceOnly)
+            std.sys.Fs.write_atomic(out_path, std.bytes.of_str(srt).view_of()) catch {
+                e => { std.sys.Stdio.write_err_bytes("写入字幕失败: $e\n") catch { _ => () }; return 1 }
+            }
+            std.sys.Stdio.write_out("转写完成 (${segs.len()} 条) -> $out_path\n") catch { _ => () }
+            0
+        }
+        "translate" => {
+            if args.len() < 2 {
+                std.sys.Stdio.write_err_bytes("用法: luma_subtitle translate <input.srt> [output.srt]\n") catch { _ => () }
+                return 2
+            }
+            let in_path = args[1]
+            let out_path = if args.len() > 2 { args[2] } else { "$in_path.translated.srt" }
+            let settings = load_settings(settings_file_path())
+            let raw = std.sys.Fs.read_text(in_path) catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.write_err_bytes("读取字幕失败: $in_path\n") catch { _ => () }; return 1 }
+                std.Malformed { .. } => { std.sys.Stdio.write_err_bytes("字幕文件不是有效 UTF-8: $in_path\n") catch { _ => () }; return 1 }
+            }
+            let segs = parse_srt(raw) catch {
+                e => { std.sys.Stdio.write_err_bytes("${e.message}\n") catch { _ => () }; return 1 }
+            }
+            let cp_path = "$in_path.checkpoint.json"
+            let outcome = translate_with_resume(segs, settings, cp_path)
+            let fmt = export_format_from_str(settings.export_format)
+            let mode = bilingual_mode_from_str(settings.bilingual_mode)
+            let rendered = render_subtitles(segs, outcome.translations, fmt, mode)
+            std.sys.Fs.write_atomic(out_path, std.bytes.of_str(rendered).view_of()) catch {
+                e => { std.sys.Stdio.write_err_bytes("写入译文失败: $e\n") catch { _ => () }; return 1 }
+            }
+            if outcome.completed {
+                std.sys.Stdio.write_out("翻译完成 (${outcome.completed_segments}/${outcome.total_segments}) -> $out_path\n") catch { _ => () }
+                0
+            } else {
+                let msg = outcome.error_message ?? "翻译中断"
+                std.sys.Stdio.write_err_bytes("$msg\n已写出部分译文至 $out_path，重新运行相同命令即可断点续翻。\n") catch { _ => () }
+                1
+            }
+        }
+        "run" => {
+            if args.len() < 2 {
+                std.sys.Stdio.write_err_bytes("用法: luma_subtitle run <media_file> [output.srt]\n") catch { _ => () }
+                return 2
+            }
+            let media = args[1]
+            let out_path = if args.len() > 2 { args[2] } else { "$media.translated.srt" }
+            let settings = load_settings(settings_file_path())
+            let work_dir = "${parent_dir(media) ?? "."}/.luma-cli-work"
+            let wav_path = "$work_dir/audio_16k.wav"
+            let prefix = "$work_dir/whisper"
+            let cp_path = "$work_dir/translation-checkpoint.json"
+            extract_audio_wav(settings.ffmpeg_path, media, wav_path) catch {
+                e => { std.sys.Stdio.write_err_bytes("${e.message}\n") catch { _ => () }; return 1 }
+            }
+            let segs = transcribe_wav_with_whisper(settings, wav_path, prefix) catch {
+                e => { std.sys.Stdio.write_err_bytes("${e.message}\n") catch { _ => () }; return 1 }
+            }
+            let outcome = translate_with_resume(segs, settings, cp_path)
+            let fmt = export_format_from_str(settings.export_format)
+            let mode = bilingual_mode_from_str(settings.bilingual_mode)
+            let rendered = render_subtitles(segs, outcome.translations, fmt, mode)
+            std.sys.Fs.write_atomic(out_path, std.bytes.of_str(rendered).view_of()) catch {
+                e => { std.sys.Stdio.write_err_bytes("写入字幕失败: $e\n") catch { _ => () }; return 1 }
+            }
+            if outcome.completed {
+                std.sys.Stdio.write_out("全流程完成 (${outcome.completed_segments}/${outcome.total_segments}) -> $out_path\n") catch { _ => () }
+                0
+            } else {
+                let msg = outcome.error_message ?? "翻译中断"
+                std.sys.Stdio.write_err_bytes("$msg\n重新运行即可从断点续翻。\n") catch { _ => () }
+                1
+            }
+        }
+        "update" => {
+            let sub = if args.len() > 1 { args[1] } else { "check" }
+            if sub == "check" {
+                let res = check_for_update() catch {
+                    e => { std.sys.Stdio.write_err_bytes("检查更新失败: ${e.message}\n") catch { _ => () }; return 1 }
+                }
+                if res.has_update {
+                    std.sys.Stdio.write_out("发现新版本: v${res.latest_version} (当前 v${res.current_version})\n发布页: ${res.release_url}\n") catch { _ => () }
+                } else {
+                    std.sys.Stdio.write_out("已是最新版本: v${res.current_version} (远程 v${res.latest_version})\n") catch { _ => () }
+                }
+                if !res.notes.trim().is_empty() {
+                    std.sys.Stdio.write_out("更新说明: ${res.notes}\n") catch { _ => () }
+                }
+                if res.asset is .Some(a) {
+                    std.sys.Stdio.write_out("当前平台包 (${current_platform_key()}): ${a.name}\n  URL: ${a.url}\n  SHA256: ${a.sha256}\n") catch { _ => () }
+                }
+                0
+            } else if sub == "download" {
+                if args.len() < 4 {
+                    std.sys.Stdio.write_err_bytes("用法: luma_subtitle update download <macos-arm64|linux-x86_64|windows-x86_64> <dest_path>\n") catch { _ => () }
+                    return 2
+                }
+                let platform = args[2]
+                let dest = args[3]
+                let res = check_for_update_with_platform(UPDATE_MANIFEST_URL, APP_VERSION, platform) catch {
+                    e => { std.sys.Stdio.write_err_bytes("获取更新清单失败: ${e.message}\n") catch { _ => () }; return 1 }
+                }
+                let .Some(asset) = res.asset else {
+                    std.sys.Stdio.write_err_bytes("更新清单中未找到平台 $platform 对应的安装包\n") catch { _ => () }
+                    return 1
+                }
+                let saved = download_and_verify_update(asset, dest) catch {
+                    e => { std.sys.Stdio.write_err_bytes("${e.message}\n") catch { _ => () }; return 1 }
+                }
+                std.sys.Stdio.write_out("更新包已下载并通过 SHA-256 校验: $saved\n") catch { _ => () }
+                0
+            } else {
+                std.sys.Stdio.write_err_bytes("用法: luma_subtitle update check | download <platform> <dest>\n") catch { _ => () }
+                2
+            }
+        }
+        _ => {
+            std.sys.Stdio.write_err_bytes("未知子命令: $cmd\n") catch { _ => () }
+            print_help()
+            2
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, CurlTransport, CurlUpdateTransport, ui.WindowHost, ui.desktop.Host.Live } {
+        let args = std.os.args()
+        if args.is_empty() || args[0] == "--gui" {
+            run_gui()
+        } else {
+            run_cli(args)
+        }
+    }
+}

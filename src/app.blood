@@ -1,0 +1,812 @@
+namespace luma_subtitle
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TaskStatus {
+    Pending
+    Extracting
+    Transcribing
+    Translating
+    PartialResumable
+    Done
+    Failed
+}
+
+pub fn task_status_label(st: TaskStatus) -> str {
+    match st {
+        .Pending => "待处理"
+        .Extracting => "提取音频"
+        .Transcribing => "语音转写"
+        .Translating => "字幕翻译"
+        .PartialResumable => "部分完成 (可续翻)"
+        .Done => "已完成"
+        .Failed => "失败"
+    }
+}
+
+pub fn task_status_tone(st: TaskStatus) -> ui.kit.BadgeTone {
+    match st {
+        .Pending => .Neutral
+        .Extracting | .Transcribing | .Translating => .Accent
+        .PartialResumable => .Warn
+        .Done => .Ok
+        .Failed => .Danger
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct MediaTask {
+    pub id: u64
+    pub media_path: str
+    pub work_dir: str
+    pub status: TaskStatus = .Pending
+    pub segments: Vec<SubtitleSegment> = []
+    pub translations: Vec<TranslatedSegment> = []
+    pub progress: f32 = 0.0
+    pub last_message: str = ""
+}
+
+pub struct AppState {
+    pub active_tab: u64 = 0
+    pub settings: Settings = default_settings()
+    pub settings_path: str = ""
+    pub tasks: Vec<MediaTask> = []
+    pub selected_task: u64 = 0
+    pub selected_cue: u64 = 0
+    pub next_task_id: u64 = 1
+    pub logs: Vec<str> = []
+    pub status_banner: str = "就绪 — 原生 Blood 桌面端（零 Tauri / 零 WebView）"
+    pub windows_x64_resolved: str = ""
+    pub prefer_cuda_release: bool = true
+    pub update_status: str = "当前版本 v2.0.0（点击检查更新）"
+    pub update_notes: str = ""
+    pub update_release_url: str = RELEASES_PAGE_URL
+    pub update_asset: Option<UpdateAsset> = .None
+    pub update_has_new: bool = false
+    // Editable fields
+    pub manual_media_field: ui.TextField = ui.TextField {}
+    pub cue_edit_field: ui.TextField = ui.TextField {}
+    pub ffmpeg_field: ui.TextField = ui.TextField { value: "ffmpeg" }
+    pub whisper_bin_field: ui.TextField = ui.TextField { value: "whisper-cli" }
+    pub whisper_model_field: ui.TextField = ui.TextField {}
+    pub whisper_lang_field: ui.TextField = ui.TextField { value: "auto" }
+    pub vad_model_field: ui.TextField = ui.TextField {}
+    pub base_url_field: ui.TextField = ui.TextField { value: "https://api.openai.com" }
+    pub api_key_field: ui.TextField = ui.TextField {}
+    pub model_field: ui.TextField = ui.TextField { value: "gpt-4o-mini" }
+    pub target_lang_field: ui.TextField = ui.TextField { value: "简体中文" }
+    pub shard_size_field: ui.TextField = ui.TextField { value: "40" }
+}
+
+pub enum Msg {
+    SwitchTab(u64)
+    PickMediaFiles
+    AddManualMedia
+    SelectTask(u64)
+    RemoveTask(u64)
+    ClearCompleted
+    RunTaskFull(u64)
+    RunTaskTranscribe(u64)
+    RunTaskTranslateResume(u64)
+    ImportSubtitleFile
+    ExportSubtitles
+    SelectCue(u64)
+    ApplyCueEdit
+    SetExportFormat(u64)
+    SetBilingualMode(u64)
+    ToggleVad
+    ToggleBaseUrlComplete
+    TogglePreferCuda
+    SaveSettings
+    ReloadSettings
+    DownloadModelPreset(str)
+    ResolveWindowsWhisper
+    CheckForUpdate
+    OpenUpdatePage
+    DownloadLatestUpdate
+    ClearLogs
+    EditManualMedia(ui.FieldChange)
+    EditCueText(ui.FieldChange)
+    EditFfmpeg(ui.FieldChange)
+    EditWhisperBin(ui.FieldChange)
+    EditWhisperModel(ui.FieldChange)
+    EditWhisperLang(ui.FieldChange)
+    EditVadModel(ui.FieldChange)
+    EditBaseUrl(ui.FieldChange)
+    EditApiKey(ui.FieldChange)
+    EditModel(ui.FieldChange)
+    EditTargetLang(ui.FieldChange)
+    EditShardSize(ui.FieldChange)
+}
+
+pub fn sync_fields_from_settings(mut state: AppState) {
+    state.ffmpeg_field.set(state.settings.ffmpeg_path)
+    state.whisper_bin_field.set(state.settings.whisper_bin_path)
+    state.whisper_model_field.set(state.settings.whisper_model_path)
+    state.whisper_lang_field.set(state.settings.whisper_language)
+    state.vad_model_field.set(state.settings.vad_model_path)
+    state.base_url_field.set(state.settings.base_url)
+    state.api_key_field.set(state.settings.api_key)
+    state.model_field.set(state.settings.model)
+    state.target_lang_field.set(state.settings.target_language)
+    state.shard_size_field.set("${state.settings.translation_shard_size}")
+}
+
+pub fn sync_settings_from_fields(mut state: AppState) {
+    let parsed_shard = parse_u64_digits(state.shard_size_field.value) ?? DEFAULT_TRANSLATION_SHARD_SIZE
+    state.settings = normalize_settings(Settings {
+        ffmpeg_path: state.ffmpeg_field.value.clone()
+        whisper_bin_path: state.whisper_bin_field.value.clone()
+        whisper_model_path: state.whisper_model_field.value.clone()
+        whisper_language: state.whisper_lang_field.value.clone()
+        enable_vad: state.settings.enable_vad
+        vad_model_path: state.vad_model_field.value.clone()
+        base_url: state.base_url_field.value.clone()
+        base_url_is_complete: state.settings.base_url_is_complete
+        api_key: state.api_key_field.value.clone()
+        model: state.model_field.value.clone()
+        temperature: state.settings.temperature
+        target_language: state.target_lang_field.value.clone()
+        translation_shard_size: parsed_shard
+        max_retries: state.settings.max_retries
+        export_format: state.settings.export_format.clone()
+        bilingual_mode: state.settings.bilingual_mode.clone()
+    })
+}
+
+pub fn init_app_state() -> AppState needs { std.sys.Env, std.sys.Fs } {
+    let path = settings_file_path()
+    let loaded = load_settings(path)
+    let state = AppState {
+        settings: loaded
+        settings_path: path.clone()
+        logs: ["[init] Luma Subtitle v2.0.0 (Blood Native UI) 已启动，配置路径: $path"]
+    }
+    sync_fields_from_settings(mut state)
+    state
+}
+
+fn push_log(mut state: AppState, line: str) {
+    state.logs.push(line.clone())
+    state.status_banner = line.clone()
+}
+
+fn base_name(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            return path[(i + 1)..path.len()].clone()
+        }
+    }
+    path.clone()
+}
+
+pub fn add_task(mut state: AppState, media_path: str) {
+    let trimmed = media_path.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let id = state.next_task_id
+    state.next_task_id += 1
+    let work_dir = "${parent_dir(trimmed) ?? "."}/.luma-work-$id"
+    state.tasks.push(MediaTask {
+        id: id
+        media_path: trimmed.clone()
+        work_dir: work_dir
+        status: .Pending
+        last_message: "已加入队列"
+    })
+    state.selected_task = state.tasks.len() - 1
+    push_log(mut state, "[queue] 添加任务 #$id: ${base_name(trimmed)}")
+}
+
+fn sync_cue_editor(mut state: AppState) {
+    if state.selected_task >= state.tasks.len() {
+        state.cue_edit_field.set("")
+        return
+    }
+    let task = state.tasks[state.selected_task]
+    if state.selected_cue >= task.segments.len() {
+        state.cue_edit_field.set("")
+        return
+    }
+    let seg = task.segments[state.selected_cue]
+    let current = find_translation(task.translations, seg.id) ?? seg.text
+    state.cue_edit_field.set(current)
+}
+
+fn run_transcribe_for_task(mut state: AppState, idx: u64) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if idx >= state.tasks.len() {
+        return false
+    }
+    sync_settings_from_fields(mut state)
+    let media_path = state.tasks[idx].media_path.clone()
+    let work_dir = state.tasks[idx].work_dir.clone()
+    let wav_path = "$work_dir/audio_16k.wav"
+    let out_prefix = "$work_dir/whisper"
+    state.tasks[idx].status = .Extracting
+    state.tasks[idx].progress = 0.2
+    push_log(mut state, "[ffmpeg] 正在提取 16kHz 单声道 WAV: ${base_name(media_path)}")
+
+    let ext_ok = try {
+        extract_audio_wav(state.settings.ffmpeg_path, media_path, wav_path)?
+        true
+    } catch {
+        e => {
+            state.tasks[idx].status = .Failed
+            state.tasks[idx].last_message = e.message.clone()
+            push_log(mut state, "[error] ${e.message}")
+            false
+        }
+    }
+    if !ext_ok {
+        return false
+    }
+
+    state.tasks[idx].status = .Transcribing
+    state.tasks[idx].progress = 0.5
+    push_log(mut state, "[whisper] 正在本地转写: ${base_name(media_path)}")
+    let segs_opt: Option<Vec<SubtitleSegment>> = try {
+        .Some(transcribe_wav_with_whisper(state.settings, wav_path, out_prefix)?)
+    } catch {
+        e => {
+            state.tasks[idx].status = .Failed
+            state.tasks[idx].last_message = e.message.clone()
+            push_log(mut state, "[error] ${e.message}")
+            .None
+        }
+    }
+    let .Some(segs) = segs_opt else { return false }
+    let count = segs.len()
+    state.tasks[idx].segments = segs
+    state.tasks[idx].progress = 0.65
+    state.tasks[idx].status = .Done
+    state.tasks[idx].last_message = "转写完成，共 $count 条字幕"
+    state.selected_task = idx
+    state.selected_cue = 0
+    sync_cue_editor(mut state)
+    push_log(mut state, "[whisper] 转写完成，共 $count 条字幕")
+    true
+}
+
+fn run_translate_for_task(mut state: AppState, idx: u64) needs { HttpTransport, std.sys.Fs } {
+    if idx >= state.tasks.len() {
+        return
+    }
+    sync_settings_from_fields(mut state)
+    if state.tasks[idx].segments.is_empty() {
+        push_log(mut state, "[warn] 当前任务没有可翻译的字幕，请先转写或导入 SRT/VTT")
+        return
+    }
+    state.tasks[idx].status = .Translating
+    let cp_path = "${state.tasks[idx].work_dir}/translation-checkpoint.json"
+    push_log(mut state, "[translate] 开始翻译 / 续翻（分片大小 ${state.settings.translation_shard_size}）...")
+    let outcome = translate_with_resume(state.tasks[idx].segments, state.settings, cp_path)
+    state.tasks[idx].translations = outcome.translations
+    let ratio = if outcome.total_segments == 0 { 1.0 } else { outcome.completed_segments.to_f32() / outcome.total_segments.to_f32() }
+    state.tasks[idx].progress = ratio
+    if outcome.completed {
+        state.tasks[idx].status = .Done
+        state.tasks[idx].last_message = "翻译完成 (${outcome.completed_segments}/${outcome.total_segments}，断点恢复 ${outcome.resumed_from_checkpoint} 条)"
+        push_log(mut state, "[translate] ${state.tasks[idx].last_message}")
+    } else {
+        state.tasks[idx].status = .PartialResumable
+        let msg = outcome.error_message ?? "翻译中断，可点击续翻继续"
+        state.tasks[idx].last_message = msg.clone()
+        push_log(mut state, "[resume] $msg")
+    }
+    state.selected_task = idx
+    sync_cue_editor(mut state)
+}
+
+pub fn handle_msg(mut state: AppState, move msg: Msg) needs { ui.desktop.Host, std.sys.Process, std.sys.Fs, HttpTransport, UpdateTransport } {
+    match move msg {
+        Msg.SwitchTab(tab) => {
+            state.active_tab = tab
+            if tab == 1 {
+                sync_cue_editor(mut state)
+            }
+        }
+        Msg.PickMediaFiles => {
+            let opts = ui.desktop.OpenFileOptions {
+                title: .Some("选择音视频文件")
+                allows_multiple: true
+                allowed_extensions: ["mp4", "mkv", "mov", "webm", "avi", "mp3", "wav", "m4a", "flac"]
+            }
+            let picked = ui.desktop.open_files(opts) catch {
+                e => {
+                    push_log(mut state, "[error] 打开文件选择器失败: $e")
+                    .None
+                }
+            }
+            if picked is .Some(paths) {
+                for i in 0..paths.len() {
+                    add_task(mut state, paths[i])
+                }
+            }
+        }
+        Msg.AddManualMedia => {
+            let p = state.manual_media_field.value.clone()
+            add_task(mut state, p)
+            state.manual_media_field.set("")
+        }
+        Msg.SelectTask(idx) => {
+            if idx < state.tasks.len() {
+                state.selected_task = idx
+                state.selected_cue = 0
+                sync_cue_editor(mut state)
+            }
+        }
+        Msg.RemoveTask(idx) => {
+            if idx < state.tasks.len() {
+                let next: Vec<MediaTask> = []
+                for i in 0..state.tasks.len() {
+                    if i != idx {
+                        next.push(state.tasks[i].clone())
+                    }
+                }
+                state.tasks = next
+                if state.selected_task >= state.tasks.len() && !state.tasks.is_empty() {
+                    state.selected_task = state.tasks.len() - 1
+                }
+            }
+        }
+        Msg.ClearCompleted => {
+            let kept: Vec<MediaTask> = []
+            for i in 0..state.tasks.len() {
+                if state.tasks[i].status != .Done {
+                    kept.push(state.tasks[i].clone())
+                }
+            }
+            state.tasks = kept
+            state.selected_task = 0
+            push_log(mut state, "[queue] 已清理已完成任务")
+        }
+        Msg.RunTaskFull(idx) => {
+            if run_transcribe_for_task(mut state, idx) {
+                run_translate_for_task(mut state, idx)
+            }
+        }
+        Msg.RunTaskTranscribe(idx) => {
+            let _ = run_transcribe_for_task(mut state, idx)
+        }
+        Msg.RunTaskTranslateResume(idx) => {
+            run_translate_for_task(mut state, idx)
+        }
+        Msg.ImportSubtitleFile => {
+            let opts = ui.desktop.OpenFileOptions {
+                title: .Some("导入 SRT / VTT / Whisper JSON 字幕")
+                allows_multiple: false
+                allowed_extensions: ["srt", "vtt", "json"]
+            }
+            let picked = ui.desktop.open_files(opts) catch { _ => .None }
+            if picked is .Some(paths) && !paths.is_empty() {
+                let p = paths[0]
+                let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(p)?) } catch {
+                    std.sys.IoError { .. } => { push_log(mut state, "[error] 读取字幕文件失败: $p"); .None }
+                    std.Malformed { .. } => { push_log(mut state, "[error] 字幕文件不是有效 UTF-8: $p"); .None }
+                }
+                if text_opt is .Some(raw) {
+                    let lower = p.lower()
+                    let segs_opt: Option<Vec<SubtitleSegment>> = try {
+                        if lower.ends_with(".vtt") {
+                            .Some(parse_vtt(raw)?)
+                        } else if lower.ends_with(".json") {
+                            .Some(parse_whisper_json(raw)?)
+                        } else {
+                            .Some(parse_srt(raw)?)
+                        }
+                    } catch {
+                        e => { push_log(mut state, "[error] ${e.message}"); .None }
+                    }
+                    if segs_opt is .Some(segs) {
+                        add_task(mut state, p)
+                        let last = state.tasks.len() - 1
+                        let count = segs.len()
+                        state.tasks[last].segments = segs
+                        state.tasks[last].last_message = "已导入 $count 条字幕"
+                        state.selected_task = last
+                        state.selected_cue = 0
+                        sync_cue_editor(mut state)
+                        push_log(mut state, "[import] 已导入 $count 条字幕: ${base_name(p)}")
+                    }
+                }
+            }
+        }
+        Msg.ExportSubtitles => {
+            if state.selected_task >= state.tasks.len() || state.tasks[state.selected_task].segments.is_empty() {
+                push_log(mut state, "[warn] 没有可导出的字幕内容")
+                return
+            }
+            let fmt = export_format_from_str(state.settings.export_format)
+            let mode = bilingual_mode_from_str(state.settings.bilingual_mode)
+            let ext = export_format_ext(fmt)
+            let opts = ui.desktop.SaveFileOptions {
+                title: .Some("导出字幕")
+                default_name: .Some("subtitle.$ext")
+                allowed_extensions: [ext.clone()]
+            }
+            let dest = ui.desktop.save_file(opts) catch { _ => .None }
+            if dest is .Some(path) {
+                let task = state.tasks[state.selected_task]
+                let rendered = render_subtitles(task.segments, task.translations, fmt, mode)
+                std.sys.Fs.write_atomic(path, std.bytes.of_str(rendered).view_of()) catch {
+                    e => {
+                        push_log(mut state, "[error] 导出字幕失败: $e")
+                        return
+                    }
+                }
+                push_log(mut state, "[export] 已导出 ${ext.upper()} 字幕至: $path")
+            }
+        }
+        Msg.SelectCue(idx) => {
+            state.selected_cue = idx
+            sync_cue_editor(mut state)
+        }
+        Msg.ApplyCueEdit => {
+            if state.selected_task < state.tasks.len() {
+                let segs_len = state.tasks[state.selected_task].segments.len()
+                if state.selected_cue < segs_len {
+                    let cue_id = state.tasks[state.selected_task].segments[state.selected_cue].id
+                    let new_text = normalize_subtitle_text(state.cue_edit_field.value)
+                    if !new_text.is_empty() {
+                        let updated: Vec<TranslatedSegment> = [TranslatedSegment { id: cue_id, text: new_text }]
+                        merge_translations(mut state.tasks[state.selected_task].translations, updated)
+                        push_log(mut state, "[edit] 已更新字幕 #$cue_id")
+                    }
+                }
+            }
+        }
+        Msg.SetExportFormat(choice) => {
+            state.settings.export_format = match choice {
+                1 => "vtt"
+                2 => "ass"
+                _ => "srt"
+            }
+        }
+        Msg.SetBilingualMode(choice) => {
+            state.settings.bilingual_mode = match choice {
+                1 => "source_only"
+                2 => "bilingual_translated_first"
+                3 => "bilingual_source_first"
+                _ => "translated_only"
+            }
+        }
+        Msg.ToggleVad => { state.settings.enable_vad = !state.settings.enable_vad }
+        Msg.ToggleBaseUrlComplete => { state.settings.base_url_is_complete = !state.settings.base_url_is_complete }
+        Msg.TogglePreferCuda => { state.prefer_cuda_release = !state.prefer_cuda_release }
+        Msg.SaveSettings => {
+            sync_settings_from_fields(mut state)
+            save_settings(state.settings_path, state.settings) catch {
+                e => {
+                    push_log(mut state, "[error] 保存设置失败: $e")
+                    return
+                }
+            }
+            push_log(mut state, "[settings] 设置已保存到 ${state.settings_path}")
+        }
+        Msg.ReloadSettings => {
+            state.settings = load_settings(state.settings_path)
+            sync_fields_from_settings(mut state)
+            push_log(mut state, "[settings] 已重新加载本地配置")
+        }
+        Msg.DownloadModelPreset(preset_id) => {
+            if find_model_preset(preset_id) is .Some(preset) {
+                let dir = parent_dir(state.settings_path) ?? "."
+                let dest = "$dir/models/${preset.file_name}"
+                push_log(mut state, "[download] 正在通过系统 curl 下载 ${preset.file_name} (${preset.size_mib} MiB)...")
+                let ok = try {
+                    download_file_via_curl(preset.url, dest)?
+                    true
+                } catch {
+                    e => { push_log(mut state, "[error] ${e.message}"); false }
+                }
+                if ok {
+                    if preset.id == "silero-vad-v6.2.0" {
+                        state.settings.vad_model_path = dest.clone()
+                        state.vad_model_field.set(dest.clone())
+                    } else {
+                        state.settings.whisper_model_path = dest.clone()
+                        state.whisper_model_field.set(dest.clone())
+                    }
+                    push_log(mut state, "[download] 模型已下载并绑定: $dest")
+                }
+            }
+        }
+        Msg.ResolveWindowsWhisper => {
+            push_log(mut state, "[whisper] 正在查询近期带 Windows x64 附件的 whisper.cpp 发布...")
+            let asset_opt: Option<ReleaseAsset> = try {
+                .Some(fetch_whisper_windows_x64_release(state.prefer_cuda_release)?)
+            } catch {
+                e => { push_log(mut state, "[error] ${e.message}"); .None }
+            }
+            if asset_opt is .Some(asset) {
+                state.windows_x64_resolved = "${asset.tag} / ${asset.name} -> ${asset.download_url}"
+                push_log(mut state, "[whisper] 已选定: ${asset.tag} (${asset.name})")
+            }
+        }
+        Msg.CheckForUpdate => {
+            push_log(mut state, "[update] 正在检查 GitHub Release 新版本...")
+            let res_opt: Option<UpdateCheckResult> = try {
+                .Some(check_for_update()?)
+            } catch {
+                e => {
+                    state.update_status = "检查更新失败: ${e.message}"
+                    push_log(mut state, "[error] ${e.message}")
+                    .None
+                }
+            }
+            if res_opt is .Some(res) {
+                state.update_has_new = res.has_update
+                state.update_notes = res.notes.clone()
+                state.update_release_url = res.release_url.clone()
+                state.update_asset = res.asset
+                if res.has_update {
+                    state.update_status = "发现新版本 v${res.latest_version}（当前 v${res.current_version}）"
+                } else {
+                    state.update_status = "已是最新版本 v${res.current_version}（远程 v${res.latest_version}）"
+                }
+                push_log(mut state, "[update] ${state.update_status}")
+            }
+        }
+        Msg.OpenUpdatePage => {
+            let url = state.update_release_url.clone()
+            ui.desktop.open_url(url) catch {
+                e => { push_log(mut state, "[error] 打开下载页失败: $e"); return }
+            }
+            push_log(mut state, "[update] 已在浏览器打开: $url")
+        }
+        Msg.DownloadLatestUpdate => {
+            if state.update_asset is .Some(asset) {
+                let dir = parent_dir(state.settings_path) ?? "."
+                let dest = "$dir/updates/${asset.name}"
+                push_log(mut state, "[update] 正在下载并校验 ${asset.name}...")
+                let ok = try {
+                    let saved = download_and_verify_update(asset, dest)?
+                    state.update_status = "更新包已下载并通过 SHA-256 校验: $saved"
+                    true
+                } catch {
+                    e => {
+                        state.update_status = "下载更新失败: ${e.message}"
+                        push_log(mut state, "[error] ${e.message}")
+                        false
+                    }
+                }
+                if ok {
+                    push_log(mut state, "[update] ${state.update_status}")
+                }
+            } else {
+                push_log(mut state, "[update] 请先点击检查更新以获取当前平台安装包信息")
+            }
+        }
+        Msg.ClearLogs => { state.logs = [] }
+        Msg.EditManualMedia(ch) => { let _ = state.manual_media_field.apply_change(ch) }
+        Msg.EditCueText(ch) => { let _ = state.cue_edit_field.apply_change(ch) }
+        Msg.EditFfmpeg(ch) => { let _ = state.ffmpeg_field.apply_change(ch) }
+        Msg.EditWhisperBin(ch) => { let _ = state.whisper_bin_field.apply_change(ch) }
+        Msg.EditWhisperModel(ch) => { let _ = state.whisper_model_field.apply_change(ch) }
+        Msg.EditWhisperLang(ch) => { let _ = state.whisper_lang_field.apply_change(ch) }
+        Msg.EditVadModel(ch) => { let _ = state.vad_model_field.apply_change(ch) }
+        Msg.EditBaseUrl(ch) => { let _ = state.base_url_field.apply_change(ch) }
+        Msg.EditApiKey(ch) => { let _ = state.api_key_field.apply_change(ch) }
+        Msg.EditModel(ch) => { let _ = state.model_field.apply_change(ch) }
+        Msg.EditTargetLang(ch) => { let _ = state.target_lang_field.apply_change(ch) }
+        Msg.EditShardSize(ch) => { let _ = state.shard_size_field.apply_change(ch) }
+    }
+}
+
+fn format_choice_index(fmt_str: str) -> u64 {
+    match export_format_from_str(fmt_str) {
+        .Srt => 0
+        .Vtt => 1
+        .Ass => 2
+    }
+}
+
+fn bilingual_choice_index(mode_str: str) -> u64 {
+    match bilingual_mode_from_str(mode_str) {
+        .TranslatedOnly => 0
+        .SourceOnly => 1
+        .BilingualTranslatedFirst => 2
+        .BilingualSourceFirst => 3
+    }
+}
+
+pub fn draw_app(state: AppState, mut v: ui.View<Msg>) {
+    let title_style = v.style(ui.Style {})
+    let muted_style = v.style(ui.Style { opacity: 0.72 })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }.with_pad_all(16.0)) { mut v =>
+        // Top bar
+        v.row("topbar", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.col("brand", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("app-title", "Luma Subtitle · Blood Native", title_style)
+                v.text("app-sub", "零 Tauri / 零 WebView 原生桌面字幕工作台 (whisper.cpp + ffmpeg + 断点续翻)", muted_style)
+            }
+            ui.kit.segments(mut v, "nav", ["任务队列", "字幕编辑", "引擎与API设置", "模型与工具", "运行日志"], state.active_tab, 520.0, .Dark) { idx => Msg.SwitchTab(idx) }
+        }
+
+        // Main content area
+        v.scroll("body", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+            match state.active_tab {
+                0 => draw_tasks_tab(state, mut v, title_style, muted_style)
+                1 => draw_subtitles_tab(state, mut v, title_style, muted_style)
+                2 => draw_settings_tab(state, mut v, muted_style)
+                3 => draw_models_tab(state, mut v, title_style, muted_style)
+                _ => draw_logs_tab(state, mut v, muted_style)
+            }
+        }
+
+        // Status bar
+        v.row("statusbar", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.badge(mut v, "ver-badge", "v$APP_VERSION", .Ok, .Dark)
+            ui.kit.badge(mut v, "engine-badge", "Blood v0.0.27", .Accent, .Dark)
+            v.text("status-text", state.status_banner, muted_style)
+        }
+    }
+}
+
+fn draw_tasks_tab(state: AppState, mut v: ui.View<Msg>, title_style: ui.StyleId, muted_style: ui.StyleId) {
+    ui.kit.card_titled(mut v, "add-media-card", "添加音视频或字幕任务", "支持本地音视频批量入队，或直接导入 SRT/VTT/Whisper JSON 进行翻译与续翻", .Default, .Dark) { mut v =>
+        v.row("add-actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "btn-pick-media", "选择音视频文件", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.PickMediaFiles)
+            ui.kit.button(mut v, "btn-import-sub", "导入 SRT / VTT", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, Msg.ImportSubtitleFile)
+            ui.kit.button(mut v, "btn-clear-done", "清理已完成", ui.kit.ButtonStyle { kind: .Ghost }, .Dark, Msg.ClearCompleted)
+        }
+        v.row("manual-row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.field(mut v, "manual-media", "手动输入文件路径", state.manual_media_field, .Dark) { move ch => Msg.EditManualMedia(ch) }
+            ui.kit.button(mut v, "btn-add-manual", "加入队列", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, Msg.AddManualMedia)
+        }
+    }
+
+    ui.kit.card_titled(mut v, "queue-card", "任务队列 (${state.tasks.len()})", "单个任务支持完整流水线、仅转写，或在翻译中断后一键续翻", .Default, .Dark) { mut v =>
+        if state.tasks.is_empty() {
+            v.text("queue-empty", "当前队列为空，请先选择音视频文件或导入字幕。", muted_style)
+        } else {
+            for i in 0..state.tasks.len() {
+                let task = state.tasks[i]
+                v.col("task-$i", ui.Box { w: .Fill, gap: 6.0 }.with_pad_all(8.0)) { mut v =>
+                    v.row("task-hdr-$i", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("task-name-$i", "#${task.id} ${base_name(task.media_path)}", title_style)
+                        ui.kit.badge(mut v, "task-st-$i", task_status_label(task.status), task_status_tone(task.status), .Dark)
+                    }
+                    v.text("task-msg-$i", "${task.media_path} · ${task.last_message}", muted_style)
+                    ui.kit.progress_bar(mut v, "task-prog-$i", task.progress, 480.0, .Dark)
+                    v.row("task-ops-$i", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                        ui.kit.button(mut v, "btn-full-$i", "转写+翻译", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, Msg.RunTaskFull(i))
+                        ui.kit.button(mut v, "btn-asr-$i", "仅转写", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.RunTaskTranscribe(i))
+                        ui.kit.button(mut v, "btn-tr-$i", "翻译 / 续翻", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.RunTaskTranslateResume(i))
+                        ui.kit.button(mut v, "btn-view-$i", "查看字幕", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.SelectTask(i))
+                        ui.kit.button(mut v, "btn-del-$i", "移除", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, .Dark, Msg.RemoveTask(i))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_subtitles_tab(state: AppState, mut v: ui.View<Msg>, title_style: ui.StyleId, muted_style: ui.StyleId) {
+    ui.kit.card_titled(mut v, "export-card", "导出格式与双语模式", "支持 SRT / VTT / ASS 三种格式及单双语排布", .Default, .Dark) { mut v =>
+        v.row("fmt-row", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+            ui.kit.segments(mut v, "fmt-seg", ["SRT", "VTT", "ASS"], format_choice_index(state.settings.export_format), 240.0, .Dark) { idx => Msg.SetExportFormat(idx) }
+            ui.kit.segments(mut v, "bi-seg", ["仅译文", "仅原文", "译文在上", "原文在上"], bilingual_choice_index(state.settings.bilingual_mode), 360.0, .Dark) { idx => Msg.SetBilingualMode(idx) }
+            ui.kit.button(mut v, "btn-export", "导出字幕文件", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.ExportSubtitles)
+        }
+    }
+
+    if state.selected_task >= state.tasks.len() || state.tasks[state.selected_task].segments.is_empty() {
+        ui.kit.card_titled(mut v, "sub-empty-card", "字幕预览与编辑", "当前没有选中的字幕数据", .Subtle, .Dark) { mut v =>
+            v.text("sub-empty", "请先在「任务队列」中完成转写或导入 SRT / VTT 文件。", muted_style)
+        }
+        return
+    }
+
+    let task = state.tasks[state.selected_task]
+    ui.kit.card_titled(mut v, "cue-edit-card", "编辑当前选中字幕", "选中下方任意条目后修改译文并点击应用", .Default, .Dark) { mut v =>
+        v.row("cue-edit-row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.field(mut v, "cue-editor", "当前字幕译文", state.cue_edit_field, .Dark) { move ch => Msg.EditCueText(ch) }
+            ui.kit.button(mut v, "btn-apply-cue", "应用修改", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.ApplyCueEdit)
+        }
+    }
+
+    ui.kit.card_titled(mut v, "cue-list-card", "字幕列表 (${task.segments.len()} 条 · 已译 ${task.translations.len()} 条)", "点击条目切换到上方编辑框", .Default, .Dark) { mut v =>
+        let max_show = if task.segments.len() > 80 { 80 } else { task.segments.len() }
+        for i in 0..max_show {
+            let seg = task.segments[i]
+            let tr = find_translation(task.translations, seg.id) ?? "（尚未翻译）"
+            v.row("cue-row-$i", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.col("cue-txt-$i", ui.Box { gap: 2.0 }) { mut v =>
+                    v.text("cue-t-$i", "#${seg.id}  ${format_srt_time(seg.start_ms)} --> ${format_srt_time(seg.end_ms)}", muted_style)
+                    v.text("cue-src-$i", "原文: ${seg.text}", title_style)
+                    v.text("cue-tr-$i", "译文: $tr", muted_style)
+                }
+                ui.kit.button(mut v, "cue-sel-$i", "编辑", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.SelectCue(i))
+            }
+        }
+    }
+}
+
+fn draw_settings_tab(state: AppState, mut v: ui.View<Msg>, muted_style: ui.StyleId) {
+    ui.kit.card_titled(mut v, "asr-cfg-card", "FFmpeg 与 whisper.cpp 本地转写配置", "默认开启 Silero VAD 以减少静音幻觉", .Default, .Dark) { mut v =>
+        ui.kit.field(mut v, "f-ffmpeg", "FFmpeg 可执行文件路径", state.ffmpeg_field, .Dark) { move ch => Msg.EditFfmpeg(ch) }
+        ui.kit.field(mut v, "f-wbin", "whisper-cli 可执行文件路径", state.whisper_bin_field, .Dark) { move ch => Msg.EditWhisperBin(ch) }
+        ui.kit.field(mut v, "f-wmodel", "Whisper 模型路径 (ggml-*.bin)", state.whisper_model_field, .Dark) { move ch => Msg.EditWhisperModel(ch) }
+        ui.kit.field(mut v, "f-wlang", "源语言代码 (auto / en / ja / zh)", state.whisper_lang_field, .Dark) { move ch => Msg.EditWhisperLang(ch) }
+        ui.kit.switch(mut v, "sw-vad", "启用 Silero VAD 语音活动检测", state.settings.enable_vad, Msg.ToggleVad, .Dark)
+        ui.kit.field(mut v, "f-vad", "Silero VAD 模型路径", state.vad_model_field, .Dark) { move ch => Msg.EditVadModel(ch) }
+    }
+
+    ui.kit.card_titled(mut v, "llm-cfg-card", "OpenAI 兼容翻译接口配置", "通过系统 curl 走标准操作系统 TLS，支持 OpenAI / DeepSeek / Qwen / Ollama / LM Studio", .Default, .Dark) { mut v =>
+        ui.kit.field(mut v, "f-url", "Base URL (如 https://api.openai.com 或 http://127.0.0.1:11434)", state.base_url_field, .Dark) { move ch => Msg.EditBaseUrl(ch) }
+        ui.kit.switch(mut v, "sw-complete", "Base URL 已包含完整 /chat/completions 路径", state.settings.base_url_is_complete, Msg.ToggleBaseUrlComplete, .Dark)
+        ui.kit.field(mut v, "f-key", "API Key (本地 Ollama / LM Studio 可留空)", state.api_key_field, .Dark) { move ch => Msg.EditApiKey(ch) }
+        ui.kit.field(mut v, "f-model", "翻译模型名称", state.model_field, .Dark) { move ch => Msg.EditModel(ch) }
+        ui.kit.field(mut v, "f-tlang", "目标语言", state.target_lang_field, .Dark) { move ch => Msg.EditTargetLang(ch) }
+        ui.kit.field(mut v, "f-shard", "分片大小 (每批字幕条数，默认 40)", state.shard_size_field, .Dark) { move ch => Msg.EditShardSize(ch) }
+        v.text("cfg-path-note", "配置文件路径: ${state.settings_path}", muted_style)
+        v.row("cfg-actions", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "btn-save-cfg", "保存配置", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.SaveSettings)
+            ui.kit.button(mut v, "btn-reload-cfg", "重新加载", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, Msg.ReloadSettings)
+        }
+    }
+}
+
+fn draw_models_tab(state: AppState, mut v: ui.View<Msg>, title_style: ui.StyleId, muted_style: ui.StyleId) {
+    ui.kit.card_titled(mut v, "updater-card", "应用更新 (当前 v$APP_VERSION)", "通过系统 curl 读取 GitHub Releases update.json 并校验 SHA-256", .Default, .Dark) { mut v =>
+        v.text("upd-status", state.update_status, title_style)
+        if !state.update_notes.trim().is_empty() {
+            v.text("upd-notes", "更新说明: ${state.update_notes}", muted_style)
+        }
+        v.row("upd-actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "btn-check-upd", "检查更新", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.CheckForUpdate)
+            ui.kit.button(mut v, "btn-open-upd", "打开下载页", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, Msg.OpenUpdatePage)
+            if state.update_asset is .Some(_) {
+                ui.kit.button(mut v, "btn-dl-upd", "下载并校验更新包", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, Msg.DownloadLatestUpdate)
+            }
+        }
+    }
+
+    ui.kit.card_titled(mut v, "win-whisper-card", "whisper.cpp Windows x64 Nightly 选包器", "自动跳过无附件的正式版（如 v1.9.4），从近期带 x64 附件的 nightly 发布中挑选", .Default, .Dark) { mut v =>
+        ui.kit.switch(mut v, "sw-cuda", "优先选择 CUDA (cuBLAS) Windows x64 包", state.prefer_cuda_release, Msg.TogglePreferCuda, .Dark)
+        ui.kit.button(mut v, "btn-resolve-win", "解析最新可用 Windows x64 发布", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.ResolveWindowsWhisper)
+        if !state.windows_x64_resolved.is_empty() {
+            v.text("win-resolved", state.windows_x64_resolved, muted_style)
+        }
+    }
+
+    let presets = whisper_model_presets()
+    ui.kit.card_titled(mut v, "presets-card", "Whisper 离线模型与 Silero VAD 预设", "固定版本直链，通过系统 curl 下载并自动绑定到当前配置", .Default, .Dark) { mut v =>
+        for i in 0..presets.len() {
+            let p = presets[i]
+            v.row("preset-$i", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.col("preset-info-$i", ui.Box { gap: 2.0 }) { mut v =>
+                    v.text("preset-name-$i", "${p.id} (${p.file_name} · ${p.size_mib} MiB)", title_style)
+                    v.text("preset-desc-$i", p.description, muted_style)
+                }
+                ui.kit.button(mut v, "preset-dl-$i", "下载并绑定", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.DownloadModelPreset(p.id.clone()))
+            }
+        }
+    }
+}
+
+fn draw_logs_tab(state: AppState, mut v: ui.View<Msg>, muted_style: ui.StyleId) {
+    ui.kit.card_titled(mut v, "logs-card", "实时运行日志 (${state.logs.len()})", "记录 ffmpeg、whisper-cli、curl 翻译与断点续翻状态", .Default, .Dark) { mut v =>
+        ui.kit.button(mut v, "btn-clear-logs", "清空日志", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.ClearLogs)
+        for i in 0..state.logs.len() {
+            v.text("log-$i", state.logs[i], muted_style)
+        }
+    }
+}
+
+pub fn run_gui() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, ui.desktop.Host, HttpTransport, UpdateTransport } {
+    let state = init_app_state()
+    ui.app.run(
+        "Luma Subtitle",
+        1120.0,
+        760.0,
+        move state,
+        draw_app,
+        { mut s, move msg, mut _cmds => handle_msg(mut s, move msg) },
+    )
+}
