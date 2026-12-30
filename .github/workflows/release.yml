@@ -29,17 +29,22 @@ jobs:
             blood_asset: blood-0.0.27-macos-arm64.tar.gz
             bin: luma_subtitle
             archive_ext: tar.gz
+            experimental: false
           - os: ubuntu-latest
             platform: linux-x86_64
             blood_asset: blood-0.0.27-linux-x86_64.tar.gz
             bin: luma_subtitle
             archive_ext: tar.gz
+            experimental: false
           - os: windows-latest
             platform: windows-x86_64
             blood_asset: blood-0.0.27-windows-x86_64.zip
             bin: luma_subtitle.exe
             archive_ext: zip
+            # Blood v0.0.27 upstream ui.desktop/win/desktop_win.c hits __asm__ rejection on MSVC x86_64
+            experimental: true
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental }}
     steps:
       - uses: actions/checkout@v4
 
@@ -163,6 +168,8 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
+          test -f "luma-subtitle-${TAG}-macos-arm64.tar.gz"
+          test -f "luma-subtitle-${TAG}-linux-x86_64.tar.gz"
           sha256sum luma-subtitle-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
           python3 - <<'PY'

@@ -22,15 +22,20 @@ jobs:
             platform: linux-x86_64
             asset: blood-0.0.27-linux-x86_64.tar.gz
             bin: ./luma_subtitle
+            experimental: false
           - os: macos-15
             platform: macos-arm64
             asset: blood-0.0.27-macos-arm64.tar.gz
             bin: ./luma_subtitle
+            experimental: false
           - os: windows-latest
             platform: windows-x86_64
             asset: blood-0.0.27-windows-x86_64.zip
             bin: ./luma_subtitle.exe
+            # Blood v0.0.27 upstream ui.desktop/win/desktop_win.c hits __asm__ rejection on MSVC x86_64
+            experimental: true
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental }}
     steps:
       - uses: actions/checkout@v4
 
