@@ -322,3 +322,305 @@ pub fn transcribe_wav_with_whisper(
         e => fail MediaError { message: e.message }
     }
 }
+
+pub const TINYASR_HF_REVISION: str = "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239"
+pub const TINYASR_HF_BASE: str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models"
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct TinyAsrAssetSpec {
+    pub id: str
+    pub archive_name: str
+    pub output_name: str
+    pub gzip_bytes: u64
+    pub gzip_sha256: str
+    pub url: str
+    pub languages: str
+    pub description: str
+}
+
+pub fn tinyasr_vad_spec() -> TinyAsrAssetSpec {
+    TinyAsrAssetSpec {
+        id: "silero-vad"
+        archive_name: "silero_vad.onnx.gz"
+        output_name: "silero_vad.onnx"
+        gzip_bytes: 1936861
+        gzip_sha256: "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13"
+        url: "$TINYASR_HF_BASE/silero_vad.onnx.gz"
+        languages: "all"
+        description: "Silero VAD ONNX（TinyASR 共享静音过滤模型，~1.9 MiB）"
+    }
+}
+
+pub fn tinyasr_model_packs() -> Vec<TinyAsrAssetSpec> {
+    [
+        TinyAsrAssetSpec {
+            id: "en-es-it-pt"
+            archive_name: "en-es-it-pt.tzf.gz"
+            output_name: "en-es-it-pt.tzf"
+            gzip_bytes: 32201841
+            gzip_sha256: "7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20"
+            url: "$TINYASR_HF_BASE/en-es-it-pt.tzf.gz"
+            languages: "en,es,it,pt"
+            description: "英语 / 西班牙语 / 意大利语 / 葡萄牙语 (~30.7 MiB)"
+        }
+        TinyAsrAssetSpec {
+            id: "zh"
+            archive_name: "zh.tzf.gz"
+            output_name: "zh.tzf"
+            gzip_bytes: 37248428
+            gzip_sha256: "533cd1ccf30fc6f4e0308dfa81f80f0323bacc51a927c1850a24e7a8e176bb59"
+            url: "$TINYASR_HF_BASE/zh.tzf.gz"
+            languages: "zh"
+            description: "中文普通话 INT4 Zipformer (~35.5 MiB)"
+        }
+        TinyAsrAssetSpec {
+            id: "ja"
+            archive_name: "ja.tzf.gz"
+            output_name: "ja.tzf"
+            gzip_bytes: 38764152
+            gzip_sha256: "a45ae9ceefd835f445129186d305162ee40a2c7603b2c8bd762e4a51cbb303d7"
+            url: "$TINYASR_HF_BASE/ja.tzf.gz"
+            languages: "ja"
+            description: "日语 INT4 Zipformer (~37.0 MiB)"
+        }
+        TinyAsrAssetSpec {
+            id: "ko"
+            archive_name: "ko.tzf.gz"
+            output_name: "ko.tzf"
+            gzip_bytes: 37771646
+            gzip_sha256: "90628502ceb88b0d06f7d47a0d01f2a2c5be7ff5df940050c8a58837396a24f0"
+            url: "$TINYASR_HF_BASE/ko.tzf.gz"
+            languages: "ko"
+            description: "韩语 INT4 Zipformer (~36.0 MiB)"
+        }
+        TinyAsrAssetSpec {
+            id: "fr-de"
+            archive_name: "fr-de.tzf.gz"
+            output_name: "fr-de.tzf"
+            gzip_bytes: 32274593
+            gzip_sha256: "bad824503ae2250abab9004e36e863746e540209e01200a2294314e185a6b226"
+            url: "$TINYASR_HF_BASE/fr-de.tzf.gz"
+            languages: "fr,de"
+            description: "法语 / 德语 INT4 Zipformer (~30.8 MiB)"
+        }
+        TinyAsrAssetSpec {
+            id: "yue"
+            archive_name: "yue.tzf.gz"
+            output_name: "yue.tzf"
+            gzip_bytes: 39728127
+            gzip_sha256: "8e7cce5aed5c546930259bb7f0eb5073b72194c2a403775b5b30e00c32fec29e"
+            url: "$TINYASR_HF_BASE/yue.tzf.gz"
+            languages: "yue"
+            description: "粤语 INT4 Zipformer (~37.9 MiB)"
+        }
+    ]
+}
+
+pub fn normalize_tinyasr_language(lang: str) -> str {
+    match lang.trim().lower() {
+        "zh-cn" | "zh-hans" | "zh-tw" | "zh-hant" => "zh"
+        "jp" => "ja"
+        "kr" => "ko"
+        "cantonese" => "yue"
+        other => other
+    }
+}
+
+pub fn find_tinyasr_pack(pack_id_or_lang: str) -> Option<TinyAsrAssetSpec> {
+    let needle = normalize_tinyasr_language(pack_id_or_lang)
+    let packs = tinyasr_model_packs()
+    for i in 0..packs.len() {
+        if packs[i].id == needle {
+            return .Some(packs[i].clone())
+        }
+        let langs = packs[i].languages.split(",")
+        for j in 0..langs.len() {
+            if langs[j].trim().lower() == needle {
+                return .Some(packs[i].clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn default_tinyasr_model_dir() -> str needs { std.sys.Env } {
+    "${config_dir()}/tinyasr"
+}
+
+pub fn tinyasr_vad_file_path(model_dir: str) -> str {
+    "${strip_trailing_slashes(model_dir)}/vad/silero_vad.onnx"
+}
+
+pub fn tinyasr_pack_file_path(model_dir: str, pack_id: str) -> str {
+    "${strip_trailing_slashes(model_dir)}/packs/$pack_id/$pack_id.tzf"
+}
+
+pub fn verify_file_sha256(path: str, expected_sha256: str) needs { std.sys.Fs } fails { MediaError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        e => fail MediaError { message: "读取文件以校验 SHA-256 失败 ($path): $e" }
+    }
+    let actual = sha256_hex_of_bytes(bytes)
+    let want = expected_sha256.trim().lower()
+    if actual != want {
+        fail MediaError { message: "SHA-256 校验失败 ($path): 期望 $want，实际 $actual" }
+    }
+}
+
+pub fn gunzip_in_place_cmd(gz_path: str) -> std.sys.Command {
+    std.sys.Command {
+        program: "gzip"
+        args: ["-df", gz_path.clone()]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+    }
+}
+
+pub fn download_and_install_tinyasr_asset(spec: TinyAsrAssetSpec, dest_dir: str) -> str needs { std.sys.Process, std.sys.Fs } fails { MediaError } {
+    std.sys.Fs.make_dir_all(dest_dir) catch {
+        e => fail MediaError { message: "创建 TinyASR 模型目录失败: $e" }
+    }
+    let base = strip_trailing_slashes(dest_dir)
+    let gz_path = "$base/${spec.archive_name}"
+    let out_path = "$base/${spec.output_name}"
+    download_file_via_curl(spec.url, gz_path)?
+    verify_file_sha256(gz_path, spec.gzip_sha256) catch {
+        e => {
+            std.sys.Fs.remove(gz_path) catch { _ => () }
+            fail e
+        }
+    }
+    let cmd = gunzip_in_place_cmd(gz_path)
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail MediaError { message: "执行 gzip 解压失败: $e" }
+    }
+    match out.status {
+        .Code(0) => ()
+        _ => fail MediaError { message: "解压 ${spec.archive_name} 失败: ${out.stderr.trim()}" }
+    }
+    out_path
+}
+
+pub fn download_tinyasr_pack(pack_id_or_lang: str, model_dir: str) -> str needs { std.sys.Process, std.sys.Fs } fails { MediaError } {
+    let .Some(pack) = find_tinyasr_pack(pack_id_or_lang) else {
+        fail MediaError { message: "未找到 TinyASR 语言包: $pack_id_or_lang（支持 en-es-it-pt / zh / ja / ko / fr-de / yue）" }
+    }
+    let root = strip_trailing_slashes(model_dir)
+    let vad_file = tinyasr_vad_file_path(root)
+    let vad_exists = std.sys.Fs.exists(vad_file) catch { _ => false }
+    if !vad_exists {
+        let _ = download_and_install_tinyasr_asset(tinyasr_vad_spec(), "$root/vad")?
+    }
+    download_and_install_tinyasr_asset(pack, "$root/packs/${pack.id}")?
+}
+
+pub fn tinyasr_bin_search_candidates(configured: str, home_dir: str, cfg_dir: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let trimmed = configured.trim()
+    if !trimmed.is_empty() && trimmed != "tinyasr-cli" && trimmed != "tinyasr-cli.exe" {
+        out.push(trimmed.clone())
+    }
+    out.push("./tinyasr-cli")
+    out.push("./tinyasr-cli.exe")
+    out.push("/Applications/Luma Subtitle.app/Contents/MacOS/tinyasr-cli")
+    if !home_dir.trim().is_empty() {
+        let h = strip_trailing_slashes(home_dir.trim())
+        out.push("$h/Applications/Luma Subtitle.app/Contents/MacOS/tinyasr-cli")
+        out.push("$h/.luma-subtitle/tools/tinyasr-cli")
+        out.push("$h/.luma-subtitle/tools/tinyasr-cli.exe")
+    }
+    if !cfg_dir.trim().is_empty() {
+        let c = strip_trailing_slashes(cfg_dir.trim())
+        out.push("$c/tools/tinyasr-cli")
+        out.push("$c/tools/tinyasr-cli.exe")
+    }
+    out
+}
+
+pub fn resolve_tinyasr_bin(configured: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? (std.sys.Env.var_non_empty("USERPROFILE") ?? "")
+    let cfg = config_dir()
+    let candidates = tinyasr_bin_search_candidates(configured, home, cfg)
+    for i in 0..candidates.len() {
+        let exists = std.sys.Fs.exists(candidates[i]) catch { _ => false }
+        if exists {
+            return candidates[i].clone()
+        }
+    }
+    let trimmed = configured.trim()
+    if trimmed.is_empty() { "tinyasr-cli" } else { trimmed.clone() }
+}
+
+pub fn tinyasr_transcribe_cmd(
+    tinyasr_bin: str,
+    model_dir: str,
+    wav_path: str,
+    output_json: str,
+    language: str,
+) -> std.sys.Command {
+    let bin = if tinyasr_bin.trim().is_empty() { "tinyasr-cli" } else { tinyasr_bin.trim().clone() }
+    let lang = normalize_tinyasr_language(if language.trim().is_empty() { "en" } else { language })
+    let args: Vec<str> = [
+        "--model-dir", model_dir.trim().clone(),
+        "--input", wav_path.clone(),
+        "--output", output_json.clone(),
+    ]
+    if !lang.is_empty() && lang != "auto" {
+        args.push("--language")
+        args.push(lang)
+    }
+    std.sys.Command {
+        program: bin
+        args: args
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+    }
+}
+
+pub fn transcribe_wav_with_tinyasr(
+    settings: Settings,
+    wav_path: str,
+    output_prefix: str,
+) -> Vec<SubtitleSegment> needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { MediaError } {
+    let model_dir = if settings.tinyasr_model_dir.trim().is_empty() {
+        default_tinyasr_model_dir()
+    } else {
+        settings.tinyasr_model_dir.trim().clone()
+    }
+    let vad_file = tinyasr_vad_file_path(model_dir)
+    let vad_ok = std.sys.Fs.exists(vad_file) catch { _ => false }
+    if !vad_ok {
+        fail MediaError { message: "TinyASR 模型尚未下载（缺少 $vad_file），请在「模型与工具」页或运行 luma_subtitle models download-tinyasr <pack> 下载" }
+    }
+    let bin = resolve_tinyasr_bin(settings.tinyasr_bin_path)
+    let json_path = "$output_prefix.tinyasr.json"
+    let cmd = tinyasr_transcribe_cmd(bin, model_dir, wav_path, json_path, settings.tinyasr_language)
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail MediaError { message: "启动 tinyasr-cli 失败 ($bin): $e" }
+    }
+    match out.status {
+        .Code(0) => ()
+        _ => fail MediaError { message: "tinyasr-cli 转写失败: ${out.stderr.trim()}" }
+    }
+    let raw = std.sys.Fs.read_text(json_path) catch {
+        std.sys.IoError { .. } => fail MediaError { message: "读取 TinyASR 输出 JSON 失败 ($json_path)" }
+        std.Malformed { .. } => fail MediaError { message: "TinyASR 输出 JSON 不是有效 UTF-8 ($json_path)" }
+    }
+    parse_tinyasr_json(raw) catch {
+        e => fail MediaError { message: e.message }
+    }
+}
+
+pub fn transcribe_wav(
+    settings: Settings,
+    wav_path: str,
+    output_prefix: str,
+) -> Vec<SubtitleSegment> needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { MediaError } {
+    match asr_engine_from_str(settings.asr_engine) {
+        .TinyAsr => transcribe_wav_with_tinyasr(settings, wav_path, output_prefix)?
+        .Whisper => transcribe_wav_with_whisper(settings, wav_path, output_prefix)?
+    }
+}

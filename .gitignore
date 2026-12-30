@@ -11,3 +11,6 @@
 translation-checkpoint.json
 .DS_Store
 Thumbs.db
+
+# Rust TinyASR CLI build artifacts
+/tools/tinyasr-cli/target/

@@ -1,7 +1,66 @@
 namespace luma_subtitle
 
+@derive(std.Eq, std.Show)
+pub struct CliTranscribeArgs {
+    pub engine_override: Option<str> = .None
+    pub language_override: Option<str> = .None
+    pub media_path: str = ""
+    pub out_path: Option<str> = .None
+}
+
+pub fn parse_cli_transcribe_args(args: [str]) -> Option<CliTranscribeArgs> {
+    let engine_override: Option<str> = .None
+    let language_override: Option<str> = .None
+    let positionals: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if (a == "--engine" || a == "-e") && i + 1 < args.len() {
+            engine_override = .Some(args[i + 1].clone())
+            i += 2
+        } else if a.starts_with("--engine=") {
+            engine_override = .Some(a[9..a.len()].clone())
+            i += 1
+        } else if (a == "--language" || a == "-l") && i + 1 < args.len() {
+            language_override = .Some(args[i + 1].clone())
+            i += 2
+        } else if a.starts_with("--language=") {
+            language_override = .Some(a[11..a.len()].clone())
+            i += 1
+        } else {
+            positionals.push(a.clone())
+            i += 1
+        }
+    }
+    if positionals.is_empty() {
+        return .None
+    }
+    let out_opt: Option<str> = if positionals.len() > 1 { .Some(positionals[1].clone()) } else { .None }
+    .Some(CliTranscribeArgs {
+        engine_override: engine_override
+        language_override: language_override
+        media_path: positionals[0].clone()
+        out_path: out_opt
+    })
+}
+
+pub fn apply_cli_asr_overrides(base: Settings, parsed: CliTranscribeArgs) -> Settings {
+    let s = base
+    if parsed.engine_override is .Some(eng) {
+        s.asr_engine = asr_engine_key(asr_engine_from_str(eng))
+    }
+    if parsed.language_override is .Some(lang) {
+        if asr_engine_from_str(s.asr_engine) == .TinyAsr {
+            s.tinyasr_language = normalize_tinyasr_language(lang)
+        } else {
+            s.whisper_language = lang.trim().clone()
+        }
+    }
+    normalize_settings(s)
+}
+
 fn print_help() needs { std.sys.Stdio } {
-    let text = "Luma Subtitle $APP_VERSION (Blood Native Desktop + CLI)\n\n用法:\n  luma_subtitle                        启动原生桌面 GUI (pkg/ui，零 Tauri / 零 WebView)\n  luma_subtitle --gui                  启动原生桌面 GUI\n  luma_subtitle help | --help          显示帮助\n  luma_subtitle version                显示版本信息\n  luma_subtitle models                 列出 Whisper 模型与 Silero VAD 预设\n  luma_subtitle settings show          显示当前 JSON 配置\n  luma_subtitle settings init          生成默认配置文件\n  luma_subtitle convert <in> <out>     转换字幕格式 (SRT / VTT / Whisper JSON -> SRT / VTT / ASS)\n  luma_subtitle transcribe <media> [out.srt]   提取音频并使用 whisper-cli 本地转写\n  luma_subtitle translate <in.srt> [out.srt]   调用 OpenAI 兼容接口翻译（自动断点续翻）\n  luma_subtitle run <media> [out.srt]          执行完整流程：提取音频 -> 转写 -> 翻译(含续翻)\n  luma_subtitle update check                   检查 GitHub Release 新版本 (update.json)\n  luma_subtitle update download <platform> <dest>  下载并校验 SHA-256 更新包\n"
+    let text = "Luma Subtitle $APP_VERSION (Blood Native Desktop + CLI)\n\n用法:\n  luma_subtitle                        启动原生桌面 GUI (pkg/ui，零 Tauri / 零 WebView)\n  luma_subtitle --gui                  启动原生桌面 GUI\n  luma_subtitle help | --help          显示帮助\n  luma_subtitle version                显示版本信息\n  luma_subtitle models                 列出 Whisper 与 TinyASR (Telegram) 离线模型预设\n  luma_subtitle models download-tinyasr <pack|lang> [dir]  下载并校验 Telegram TinyASR 模型包\n  luma_subtitle settings show          显示当前 JSON 配置\n  luma_subtitle settings init          生成默认配置文件\n  luma_subtitle convert <in> <out>     转换字幕格式 (SRT / VTT / Whisper或TinyASR JSON -> SRT / VTT / ASS)\n  luma_subtitle transcribe [--engine whisper|tinyasr] [--language <lang>] <media> [out.srt]\n                                       提取音频并使用本地引擎转写\n  luma_subtitle translate <in.srt> [out.srt]   调用 OpenAI 兼容接口翻译（自动断点续翻）\n  luma_subtitle run|pipeline [--engine whisper|tinyasr] [--language <lang>] <media> [out.srt]\n                                       执行完整流程：提取音频 -> 转写 -> 翻译(含续翻)\n  luma_subtitle update check                   检查 GitHub Release 新版本 (update.json)\n  luma_subtitle update download <platform> <dest>  下载并校验 SHA-256 更新包\n"
     std.sys.Stdio.write_out(text) catch { _ => () }
 }
 
@@ -17,10 +76,33 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, st
             0
         }
         "models" => {
+            if args.len() > 1 && args[1] == "download-tinyasr" {
+                if args.len() < 3 {
+                    std.sys.Stdio.write_err_bytes("用法: luma_subtitle models download-tinyasr <en-es-it-pt|zh|ja|ko|fr-de|yue|lang> [model_dir]\n") catch { _ => () }
+                    return 2
+                }
+                let pack_arg = args[2]
+                let model_dir = if args.len() > 3 { args[3].clone() } else { default_tinyasr_model_dir() }
+                std.sys.Stdio.write_out("正在下载并校验 Telegram TinyASR 模型 ($pack_arg) -> $model_dir ...\n") catch { _ => () }
+                let installed = download_tinyasr_pack(pack_arg, model_dir) catch {
+                    e => { std.sys.Stdio.write_err_bytes("${e.message}\n") catch { _ => () }; return 1 }
+                }
+                std.sys.Stdio.write_out("TinyASR 模型已就绪 (SHA-256 校验通过): $installed\n") catch { _ => () }
+                return 0
+            }
+            std.sys.Stdio.write_out("=== Whisper.cpp 模型预设 ===\n") catch { _ => () }
             let presets = whisper_model_presets()
             for i in 0..presets.len() {
                 let p = presets[i]
                 std.sys.Stdio.write_out("${p.id}  (${p.size_mib} MiB)  ${p.file_name}\n  ${p.url}\n") catch { _ => () }
+            }
+            std.sys.Stdio.write_out("\n=== TinyASR (Telegram) 模型包 (HF rev $TINYASR_HF_REVISION) ===\n") catch { _ => () }
+            let vad = tinyasr_vad_spec()
+            std.sys.Stdio.write_out("${vad.id}  (${vad.gzip_bytes} B gz)  ${vad.output_name}  sha256:${vad.gzip_sha256}\n  ${vad.url}\n") catch { _ => () }
+            let packs = tinyasr_model_packs()
+            for i in 0..packs.len() {
+                let pk = packs[i]
+                std.sys.Stdio.write_out("${pk.id}  [${pk.languages}]  (${pk.gzip_bytes} B gz)  sha256:${pk.gzip_sha256}\n  ${pk.url}\n") catch { _ => () }
             }
             0
         }
@@ -60,38 +142,47 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, st
                 if lower_in.ends_with(".vtt") {
                     parse_vtt(raw)?
                 } else if lower_in.ends_with(".json") {
-                    parse_whisper_json(raw)?
+                    if raw.contains("\"engine\":\"tinyasr\"") || raw.contains("\"start_ms\"") {
+                        parse_tinyasr_json(raw)?
+                    } else {
+                        parse_whisper_json(raw)?
+                    }
                 } else {
                     parse_srt(raw)?
                 }
             } catch {
-                e => { std.sys.Stdio.write_err_bytes("解析字幕失败: ${e.message}\n") catch { _ => () }; return 1 }
+                e => { std.sys.Stdio.write_err_bytes("${e.message}\n") catch { _ => () }; return 1 }
             }
-            let lower_out = out_path.lower()
-            let fmt: ExportFormat = if lower_out.ends_with(".vtt") { .Vtt } else if lower_out.ends_with(".ass") { .Ass } else { .Srt }
+            let fmt = if out_path.lower().ends_with(".vtt") {
+                ExportFormat.Vtt
+            } else if out_path.lower().ends_with(".ass") {
+                ExportFormat.Ass
+            } else {
+                ExportFormat.Srt
+            }
             let empty_tr: Vec<TranslatedSegment> = []
             let rendered = render_subtitles(segs, empty_tr, fmt, .SourceOnly)
             std.sys.Fs.write_atomic(out_path, std.bytes.of_str(rendered).view_of()) catch {
-                e => { std.sys.Stdio.write_err_bytes("写出字幕失败: $e\n") catch { _ => () }; return 1 }
+                e => { std.sys.Stdio.write_err_bytes("写入输出文件失败: $e\n") catch { _ => () }; return 1 }
             }
             std.sys.Stdio.write_out("已转换 ${segs.len()} 条字幕 -> $out_path\n") catch { _ => () }
             0
         }
         "transcribe" => {
-            if args.len() < 2 {
-                std.sys.Stdio.write_err_bytes("用法: luma_subtitle transcribe <media_file> [output.srt]\n") catch { _ => () }
+            let .Some(parsed) = parse_cli_transcribe_args(args) else {
+                std.sys.Stdio.write_err_bytes("用法: luma_subtitle transcribe [--engine whisper|tinyasr] [--language <lang>] <media_file> [output.srt]\n") catch { _ => () }
                 return 2
             }
-            let media = args[1]
-            let out_path = if args.len() > 2 { args[2] } else { "$media.srt" }
-            let settings = load_settings(settings_file_path())
+            let media = parsed.media_path.clone()
+            let out_path = parsed.out_path ?? "$media.srt"
+            let settings = apply_cli_asr_overrides(load_settings(settings_file_path()), parsed)
             let work_dir = "${parent_dir(media) ?? "."}/.luma-cli-work"
             let wav_path = "$work_dir/audio_16k.wav"
-            let prefix = "$work_dir/whisper"
+            let prefix = "$work_dir/asr"
             extract_audio_wav(settings.ffmpeg_path, media, wav_path) catch {
                 e => { std.sys.Stdio.write_err_bytes("${e.message}\n") catch { _ => () }; return 1 }
             }
-            let segs = transcribe_wav_with_whisper(settings, wav_path, prefix) catch {
+            let segs = transcribe_wav(settings, wav_path, prefix) catch {
                 e => { std.sys.Stdio.write_err_bytes("${e.message}\n") catch { _ => () }; return 1 }
             }
             let empty_tr: Vec<TranslatedSegment> = []
@@ -99,7 +190,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, st
             std.sys.Fs.write_atomic(out_path, std.bytes.of_str(srt).view_of()) catch {
                 e => { std.sys.Stdio.write_err_bytes("写入字幕失败: $e\n") catch { _ => () }; return 1 }
             }
-            std.sys.Stdio.write_out("转写完成 (${segs.len()} 条) -> $out_path\n") catch { _ => () }
+            std.sys.Stdio.write_out("转写完成 [${settings.asr_engine}] (${segs.len()} 条) -> $out_path\n") catch { _ => () }
             0
         }
         "translate" => {
@@ -134,22 +225,22 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, st
                 1
             }
         }
-        "run" => {
-            if args.len() < 2 {
-                std.sys.Stdio.write_err_bytes("用法: luma_subtitle run <media_file> [output.srt]\n") catch { _ => () }
+        "run" | "pipeline" => {
+            let .Some(parsed) = parse_cli_transcribe_args(args) else {
+                std.sys.Stdio.write_err_bytes("用法: luma_subtitle run [--engine whisper|tinyasr] [--language <lang>] <media_file> [output.srt]\n") catch { _ => () }
                 return 2
             }
-            let media = args[1]
-            let out_path = if args.len() > 2 { args[2] } else { "$media.translated.srt" }
-            let settings = load_settings(settings_file_path())
+            let media = parsed.media_path.clone()
+            let out_path = parsed.out_path ?? "$media.translated.srt"
+            let settings = apply_cli_asr_overrides(load_settings(settings_file_path()), parsed)
             let work_dir = "${parent_dir(media) ?? "."}/.luma-cli-work"
             let wav_path = "$work_dir/audio_16k.wav"
-            let prefix = "$work_dir/whisper"
+            let prefix = "$work_dir/asr"
             let cp_path = "$work_dir/translation-checkpoint.json"
             extract_audio_wav(settings.ffmpeg_path, media, wav_path) catch {
                 e => { std.sys.Stdio.write_err_bytes("${e.message}\n") catch { _ => () }; return 1 }
             }
-            let segs = transcribe_wav_with_whisper(settings, wav_path, prefix) catch {
+            let segs = transcribe_wav(settings, wav_path, prefix) catch {
                 e => { std.sys.Stdio.write_err_bytes("${e.message}\n") catch { _ => () }; return 1 }
             }
             let outcome = translate_with_resume(segs, settings, cp_path)
@@ -160,7 +251,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, st
                 e => { std.sys.Stdio.write_err_bytes("写入字幕失败: $e\n") catch { _ => () }; return 1 }
             }
             if outcome.completed {
-                std.sys.Stdio.write_out("全流程完成 (${outcome.completed_segments}/${outcome.total_segments}) -> $out_path\n") catch { _ => () }
+                std.sys.Stdio.write_out("全流程完成 [${settings.asr_engine}] (${outcome.completed_segments}/${outcome.total_segments}) -> $out_path\n") catch { _ => () }
                 0
             } else {
                 let msg = outcome.error_message ?? "翻译中断"

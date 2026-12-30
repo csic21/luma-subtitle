@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.1.0 — 2026-12-30
+
+### Windows x86_64 first-class support
+- Vendored Blood v0.0.27 ui.desktop as the local workspace member luma_desktop (vendor/luma_desktop + workspace.blood) so the Windows MSVC x86_64 build no longer fails Blood's external-package strict asm scanner on Clang <intrin.h> pulled in by <shlobj.h>.
+- windows-x86_64 is now a required CI and Release job (experimental: false), with the MSVC x64 developer environment (ilammy/msvc-dev-cmd@v1).
+- Windows releases ship luma-subtitle-<tag>-windows-x86_64.zip containing both luma_subtitle.exe and tinyasr-cli.exe.
+
+### Telegram TinyASR integration
+- Added Telegram TinyASR (dkaraush/tinyasr, Apache-2.0, vendored at tools/tinyasr-cli/vendor/tinyasr) as a first-class ASR engine alongside whisper.cpp.
+- Bundled zero-dependency tinyasr-cli next to luma_subtitle: inside Luma Subtitle.app/Contents/MacOS/ in the macOS .dmg, in the Linux .tar.gz, and in the Windows .zip.
+- Desktop UI: engine selector between Whisper.cpp and TinyASR (Telegram) in Engine & API Settings, plus a Models & Tools card that shows tinyasr-cli status and one-click download + SHA-256 verification of pinned TelegramMessenger/TinyASR packs (en-es-it-pt, zh, ja, ko, fr-de, yue, plus shared Silero VAD).
+- CLI: transcribe / run / pipeline accept --engine whisper|tinyasr and --language <lang>; luma_subtitle models download-tinyasr <pack|lang> [dir] downloads and verifies a pack. Existing settings JSON without TinyASR fields still loads with whisper as the default engine.
+
 ## 2.0.1 — 2026-12-30
 
 ### macOS .app + .dmg packaging

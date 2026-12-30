@@ -3,14 +3,37 @@ namespace luma_subtitle
 pub const DEFAULT_TRANSLATION_SHARD_SIZE: u64 = 40
 pub const MAX_TRANSLATION_SHARD_SIZE: u64 = 200
 
+@derive(Copy, std.Eq, std.Show)
+pub enum AsrEngine {
+    Whisper
+    TinyAsr
+}
+
+pub fn asr_engine_from_str(s: str) -> AsrEngine {
+    match s.trim().lower() {
+        "tinyasr" | "tiny-asr" | "telegram" => .TinyAsr
+        _ => .Whisper
+    }
+}
+
+pub fn asr_engine_key(engine: AsrEngine) -> str {
+    match engine {
+        .Whisper => "whisper"
+        .TinyAsr => "tinyasr"
+    }
+}
 @derive(std.Eq, std.Show, std.Json)
 pub struct Settings {
+    pub asr_engine: str = "whisper"
     pub ffmpeg_path: str = "ffmpeg"
     pub whisper_bin_path: str = "whisper-cli"
     pub whisper_model_path: str = ""
     pub whisper_language: str = "auto"
     pub enable_vad: bool = true
     pub vad_model_path: str = ""
+    pub tinyasr_bin_path: str = "tinyasr-cli"
+    pub tinyasr_model_dir: str = ""
+    pub tinyasr_language: str = "en"
     pub base_url: str = "https://api.openai.com"
     pub base_url_is_complete: bool = false
     pub api_key: str = ""
@@ -49,12 +72,16 @@ pub fn normalize_temperature(t: f64) -> f64 {
 
 pub fn normalize_settings(s: Settings) -> Settings {
     Settings {
+        asr_engine: asr_engine_key(asr_engine_from_str(s.asr_engine))
         ffmpeg_path: if s.ffmpeg_path.trim().is_empty() { "ffmpeg" } else { s.ffmpeg_path.trim().clone() }
         whisper_bin_path: if s.whisper_bin_path.trim().is_empty() { "whisper-cli" } else { s.whisper_bin_path.trim().clone() }
         whisper_model_path: s.whisper_model_path.trim().clone()
         whisper_language: if s.whisper_language.trim().is_empty() { "auto" } else { s.whisper_language.trim().clone() }
         enable_vad: s.enable_vad
         vad_model_path: s.vad_model_path.trim().clone()
+        tinyasr_bin_path: if s.tinyasr_bin_path.trim().is_empty() { "tinyasr-cli" } else { s.tinyasr_bin_path.trim().clone() }
+        tinyasr_model_dir: s.tinyasr_model_dir.trim().clone()
+        tinyasr_language: if s.tinyasr_language.trim().is_empty() { "en" } else { s.tinyasr_language.trim().lower() }
         base_url: if s.base_url.trim().is_empty() { "https://api.openai.com" } else { s.base_url.trim().clone() }
         base_url_is_complete: s.base_url_is_complete
         api_key: s.api_key.trim().clone()

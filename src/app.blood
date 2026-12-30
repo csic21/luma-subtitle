@@ -57,7 +57,7 @@ pub struct AppState {
     pub status_banner: str = "就绪 — 原生 Blood 桌面端（零 Tauri / 零 WebView）"
     pub windows_x64_resolved: str = ""
     pub prefer_cuda_release: bool = true
-    pub update_status: str = "当前版本 v2.0.1（点击检查更新）"
+    pub update_status: str = "当前版本 v2.1.0（点击检查更新）"
     pub update_notes: str = ""
     pub update_release_url: str = RELEASES_PAGE_URL
     pub update_asset: Option<UpdateAsset> = .None
@@ -70,6 +70,10 @@ pub struct AppState {
     pub whisper_model_field: ui.TextField = ui.TextField {}
     pub whisper_lang_field: ui.TextField = ui.TextField { value: "auto" }
     pub vad_model_field: ui.TextField = ui.TextField {}
+    pub tinyasr_bin_field: ui.TextField = ui.TextField { value: "tinyasr-cli" }
+    pub tinyasr_model_dir_field: ui.TextField = ui.TextField {}
+    pub tinyasr_lang_field: ui.TextField = ui.TextField { value: "en" }
+    pub tinyasr_bin_status: str = ""
     pub base_url_field: ui.TextField = ui.TextField { value: "https://api.openai.com" }
     pub api_key_field: ui.TextField = ui.TextField {}
     pub model_field: ui.TextField = ui.TextField { value: "gpt-4o-mini" }
@@ -93,12 +97,15 @@ pub enum Msg {
     ApplyCueEdit
     SetExportFormat(u64)
     SetBilingualMode(u64)
+    SetAsrEngine(u64)
     ToggleVad
     ToggleBaseUrlComplete
     TogglePreferCuda
     SaveSettings
     ReloadSettings
     DownloadModelPreset(str)
+    DownloadTinyAsrPack(str)
+    CheckTinyAsrBin
     ResolveWindowsWhisper
     CheckForUpdate
     OpenUpdatePage
@@ -111,6 +118,9 @@ pub enum Msg {
     EditWhisperModel(ui.FieldChange)
     EditWhisperLang(ui.FieldChange)
     EditVadModel(ui.FieldChange)
+    EditTinyAsrBin(ui.FieldChange)
+    EditTinyAsrModelDir(ui.FieldChange)
+    EditTinyAsrLang(ui.FieldChange)
     EditBaseUrl(ui.FieldChange)
     EditApiKey(ui.FieldChange)
     EditModel(ui.FieldChange)
@@ -124,6 +134,9 @@ pub fn sync_fields_from_settings(mut state: AppState) {
     state.whisper_model_field.set(state.settings.whisper_model_path)
     state.whisper_lang_field.set(state.settings.whisper_language)
     state.vad_model_field.set(state.settings.vad_model_path)
+    state.tinyasr_bin_field.set(state.settings.tinyasr_bin_path)
+    state.tinyasr_model_dir_field.set(state.settings.tinyasr_model_dir)
+    state.tinyasr_lang_field.set(state.settings.tinyasr_language)
     state.base_url_field.set(state.settings.base_url)
     state.api_key_field.set(state.settings.api_key)
     state.model_field.set(state.settings.model)
@@ -134,12 +147,16 @@ pub fn sync_fields_from_settings(mut state: AppState) {
 pub fn sync_settings_from_fields(mut state: AppState) {
     let parsed_shard = parse_u64_digits(state.shard_size_field.value) ?? DEFAULT_TRANSLATION_SHARD_SIZE
     state.settings = normalize_settings(Settings {
+        asr_engine: state.settings.asr_engine.clone()
         ffmpeg_path: state.ffmpeg_field.value.clone()
         whisper_bin_path: state.whisper_bin_field.value.clone()
         whisper_model_path: state.whisper_model_field.value.clone()
         whisper_language: state.whisper_lang_field.value.clone()
         enable_vad: state.settings.enable_vad
         vad_model_path: state.vad_model_field.value.clone()
+        tinyasr_bin_path: state.tinyasr_bin_field.value.clone()
+        tinyasr_model_dir: state.tinyasr_model_dir_field.value.clone()
+        tinyasr_language: state.tinyasr_lang_field.value.clone()
         base_url: state.base_url_field.value.clone()
         base_url_is_complete: state.settings.base_url_is_complete
         api_key: state.api_key_field.value.clone()
@@ -153,13 +170,25 @@ pub fn sync_settings_from_fields(mut state: AppState) {
     })
 }
 
+pub fn tinyasr_status_summary(configured_bin: str, configured_dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let resolved = resolve_tinyasr_bin(configured_bin)
+    let bin_found = std.sys.Fs.exists(resolved) catch { _ => false }
+    let dir = if configured_dir.trim().is_empty() { default_tinyasr_model_dir() } else { configured_dir.trim().clone() }
+    let vad_ok = std.sys.Fs.exists(tinyasr_vad_file_path(dir)) catch { _ => false }
+    let bin_label = if bin_found { "已就绪 ($resolved)" } else { "将从 PATH 查找 ($resolved)" }
+    let vad_label = if vad_ok { "VAD 已就绪" } else { "尚未下载模型" }
+    "tinyasr-cli: $bin_label · 模型目录: $dir ($vad_label)"
+}
+
 pub fn init_app_state() -> AppState needs { std.sys.Env, std.sys.Fs } {
     let path = settings_file_path()
     let loaded = load_settings(path)
+    let ta_status = tinyasr_status_summary(loaded.tinyasr_bin_path, loaded.tinyasr_model_dir)
     let state = AppState {
         settings: loaded
         settings_path: path.clone()
-        logs: ["[init] Luma Subtitle v2.0.1 (Blood Native UI) 已启动，配置路径: $path"]
+        tinyasr_bin_status: ta_status
+        logs: ["[init] Luma Subtitle v2.1.0 (Blood Native UI) 已启动，配置路径: $path"]
     }
     sync_fields_from_settings(mut state)
     state
@@ -216,7 +245,7 @@ fn sync_cue_editor(mut state: AppState) {
     state.cue_edit_field.set(current)
 }
 
-fn run_transcribe_for_task(mut state: AppState, idx: u64) -> bool needs { std.sys.Process, std.sys.Fs } {
+fn run_transcribe_for_task(mut state: AppState, idx: u64) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     if idx >= state.tasks.len() {
         return false
     }
@@ -224,7 +253,7 @@ fn run_transcribe_for_task(mut state: AppState, idx: u64) -> bool needs { std.sy
     let media_path = state.tasks[idx].media_path.clone()
     let work_dir = state.tasks[idx].work_dir.clone()
     let wav_path = "$work_dir/audio_16k.wav"
-    let out_prefix = "$work_dir/whisper"
+    let out_prefix = "$work_dir/asr"
     state.tasks[idx].status = .Extracting
     state.tasks[idx].progress = 0.2
     push_log(mut state, "[ffmpeg] 正在提取 16kHz 单声道 WAV: ${base_name(media_path)}")
@@ -246,9 +275,10 @@ fn run_transcribe_for_task(mut state: AppState, idx: u64) -> bool needs { std.sy
 
     state.tasks[idx].status = .Transcribing
     state.tasks[idx].progress = 0.5
-    push_log(mut state, "[whisper] 正在本地转写: ${base_name(media_path)}")
+    let eng_label = state.settings.asr_engine.clone()
+    push_log(mut state, "[$eng_label] 正在本地转写: ${base_name(media_path)}")
     let segs_opt: Option<Vec<SubtitleSegment>> = try {
-        .Some(transcribe_wav_with_whisper(state.settings, wav_path, out_prefix)?)
+        .Some(transcribe_wav(state.settings, wav_path, out_prefix)?)
     } catch {
         e => {
             state.tasks[idx].status = .Failed
@@ -266,7 +296,7 @@ fn run_transcribe_for_task(mut state: AppState, idx: u64) -> bool needs { std.sy
     state.selected_task = idx
     state.selected_cue = 0
     sync_cue_editor(mut state)
-    push_log(mut state, "[whisper] 转写完成，共 $count 条字幕")
+    push_log(mut state, "[$eng_label] 转写完成，共 $count 条字幕")
     true
 }
 
@@ -300,7 +330,7 @@ fn run_translate_for_task(mut state: AppState, idx: u64) needs { HttpTransport, 
     sync_cue_editor(mut state)
 }
 
-pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host, std.sys.Process, std.sys.Fs, HttpTransport, UpdateTransport } {
+pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host, std.sys.Env, std.sys.Process, std.sys.Fs, HttpTransport, UpdateTransport } {
     match move msg {
         Msg.SwitchTab(tab) => {
             state.active_tab = tab
@@ -473,6 +503,10 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
                 _ => "translated_only"
             }
         }
+        Msg.SetAsrEngine(idx) => {
+            state.settings.asr_engine = if idx == 1 { "tinyasr" } else { "whisper" }
+            push_log(mut state, "[settings] 已切换本地转写引擎: ${state.settings.asr_engine}")
+        }
         Msg.ToggleVad => { state.settings.enable_vad = !state.settings.enable_vad }
         Msg.ToggleBaseUrlComplete => { state.settings.base_url_is_complete = !state.settings.base_url_is_complete }
         Msg.TogglePreferCuda => { state.prefer_cuda_release = !state.prefer_cuda_release }
@@ -512,6 +546,31 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
                     }
                     push_log(mut state, "[download] 模型已下载并绑定: $dest")
                 }
+            }
+        }
+        Msg.CheckTinyAsrBin => {
+            sync_settings_from_fields(mut state)
+            state.tinyasr_bin_status = tinyasr_status_summary(state.settings.tinyasr_bin_path, state.settings.tinyasr_model_dir)
+            push_log(mut state, "[tinyasr] ${state.tinyasr_bin_status}")
+        }
+        Msg.DownloadTinyAsrPack(pack_id) => {
+            sync_settings_from_fields(mut state)
+            let dir = if state.settings.tinyasr_model_dir.trim().is_empty() {
+                default_tinyasr_model_dir()
+            } else {
+                state.settings.tinyasr_model_dir.trim().clone()
+            }
+            push_log(mut state, "[tinyasr] 正在下载并校验 Telegram TinyASR 模型包 ($pack_id) -> $dir ...")
+            let installed_opt: Option<str> = try {
+                .Some(download_tinyasr_pack(pack_id, dir)?)
+            } catch {
+                e => { push_log(mut state, "[error] ${e.message}"); .None }
+            }
+            if installed_opt is .Some(installed) {
+                state.settings.tinyasr_model_dir = dir.clone()
+                state.tinyasr_model_dir_field.set(dir.clone())
+                state.tinyasr_bin_status = tinyasr_status_summary(state.settings.tinyasr_bin_path, state.settings.tinyasr_model_dir)
+                push_log(mut state, "[tinyasr] 模型已下载并通过 SHA-256 校验: $installed")
             }
         }
         Msg.ResolveWindowsWhisper => {
@@ -588,11 +647,21 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
         Msg.EditWhisperModel(ch) => { let _ = state.whisper_model_field.apply_change(ch) }
         Msg.EditWhisperLang(ch) => { let _ = state.whisper_lang_field.apply_change(ch) }
         Msg.EditVadModel(ch) => { let _ = state.vad_model_field.apply_change(ch) }
+        Msg.EditTinyAsrBin(ch) => { let _ = state.tinyasr_bin_field.apply_change(ch) }
+        Msg.EditTinyAsrModelDir(ch) => { let _ = state.tinyasr_model_dir_field.apply_change(ch) }
+        Msg.EditTinyAsrLang(ch) => { let _ = state.tinyasr_lang_field.apply_change(ch) }
         Msg.EditBaseUrl(ch) => { let _ = state.base_url_field.apply_change(ch) }
         Msg.EditApiKey(ch) => { let _ = state.api_key_field.apply_change(ch) }
         Msg.EditModel(ch) => { let _ = state.model_field.apply_change(ch) }
         Msg.EditTargetLang(ch) => { let _ = state.target_lang_field.apply_change(ch) }
         Msg.EditShardSize(ch) => { let _ = state.shard_size_field.apply_change(ch) }
+    }
+}
+
+fn asr_engine_choice_index(engine_str: str) -> u64 {
+    match asr_engine_from_str(engine_str) {
+        .TinyAsr => 1
+        .Whisper => 0
     }
 }
 
@@ -622,7 +691,7 @@ pub fn draw_app(state: AppState, mut v: ui.View<Msg>) {
         v.row("topbar", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
             v.col("brand", ui.Box { gap: 2.0 }) { mut v =>
                 v.text("app-title", "Luma Subtitle · Blood Native", title_style)
-                v.text("app-sub", "零 Tauri / 零 WebView 原生桌面字幕工作台 (whisper.cpp + ffmpeg + 断点续翻)", muted_style)
+                v.text("app-sub", "零 Tauri / 零 WebView 原生桌面字幕工作台 (whisper.cpp / TinyASR + ffmpeg + 断点续翻)", muted_style)
             }
             ui.kit.segments(mut v, "nav", ["任务队列", "字幕编辑", "引擎与API设置", "模型与工具", "运行日志"], state.active_tab, 520.0, .Dark) { idx => Msg.SwitchTab(idx) }
         }
@@ -728,13 +797,21 @@ fn draw_subtitles_tab(state: AppState, mut v: ui.View<Msg>, title_style: ui.Styl
 }
 
 fn draw_settings_tab(state: AppState, mut v: ui.View<Msg>, muted_style: ui.StyleId) {
-    ui.kit.card_titled(mut v, "asr-cfg-card", "FFmpeg 与 whisper.cpp 本地转写配置", "默认开启 Silero VAD 以减少静音幻觉", .Default, .Dark) { mut v =>
+    ui.kit.card_titled(mut v, "asr-cfg-card", "FFmpeg 与本地语音识别引擎配置", "支持 whisper.cpp 与 Telegram TinyASR 双引擎切换", .Default, .Dark) { mut v =>
+        ui.kit.segments(mut v, "asr-eng", ["Whisper.cpp", "TinyASR (Telegram)"], asr_engine_choice_index(state.settings.asr_engine), 320.0, .Dark) { idx => Msg.SetAsrEngine(idx) }
         ui.kit.field(mut v, "f-ffmpeg", "FFmpeg 可执行文件路径", state.ffmpeg_field, .Dark) { move ch => Msg.EditFfmpeg(ch) }
-        ui.kit.field(mut v, "f-wbin", "whisper-cli 可执行文件路径", state.whisper_bin_field, .Dark) { move ch => Msg.EditWhisperBin(ch) }
-        ui.kit.field(mut v, "f-wmodel", "Whisper 模型路径 (ggml-*.bin)", state.whisper_model_field, .Dark) { move ch => Msg.EditWhisperModel(ch) }
-        ui.kit.field(mut v, "f-wlang", "源语言代码 (auto / en / ja / zh)", state.whisper_lang_field, .Dark) { move ch => Msg.EditWhisperLang(ch) }
-        ui.kit.switch(mut v, "sw-vad", "启用 Silero VAD 语音活动检测", state.settings.enable_vad, Msg.ToggleVad, .Dark)
-        ui.kit.field(mut v, "f-vad", "Silero VAD 模型路径", state.vad_model_field, .Dark) { move ch => Msg.EditVadModel(ch) }
+        if asr_engine_from_str(state.settings.asr_engine) == .TinyAsr {
+            ui.kit.field(mut v, "f-tbin", "tinyasr-cli 可执行文件路径（留空或默认自动发现）", state.tinyasr_bin_field, .Dark) { move ch => Msg.EditTinyAsrBin(ch) }
+            ui.kit.field(mut v, "f-tdir", "TinyASR 模型目录（留空使用默认配置目录/tinyasr）", state.tinyasr_model_dir_field, .Dark) { move ch => Msg.EditTinyAsrModelDir(ch) }
+            ui.kit.field(mut v, "f-tlang", "TinyASR 源语言代码 (en / zh / ja / ko / fr / de / es / it / pt / yue)", state.tinyasr_lang_field, .Dark) { move ch => Msg.EditTinyAsrLang(ch) }
+            v.text("tinyasr-status-hint", state.tinyasr_bin_status, muted_style)
+        } else {
+            ui.kit.field(mut v, "f-wbin", "whisper-cli 可执行文件路径", state.whisper_bin_field, .Dark) { move ch => Msg.EditWhisperBin(ch) }
+            ui.kit.field(mut v, "f-wmodel", "Whisper 模型路径 (ggml-*.bin)", state.whisper_model_field, .Dark) { move ch => Msg.EditWhisperModel(ch) }
+            ui.kit.field(mut v, "f-wlang", "源语言代码 (auto / en / ja / zh)", state.whisper_lang_field, .Dark) { move ch => Msg.EditWhisperLang(ch) }
+            ui.kit.switch(mut v, "sw-vad", "启用 Silero VAD 语音活动检测", state.settings.enable_vad, Msg.ToggleVad, .Dark)
+            ui.kit.field(mut v, "f-vad", "Silero VAD 模型路径", state.vad_model_field, .Dark) { move ch => Msg.EditVadModel(ch) }
+        }
     }
 
     ui.kit.card_titled(mut v, "llm-cfg-card", "OpenAI 兼容翻译接口配置", "通过系统 curl 走标准操作系统 TLS，支持 OpenAI / DeepSeek / Qwen / Ollama / LM Studio", .Default, .Dark) { mut v =>
@@ -772,6 +849,24 @@ fn draw_models_tab(state: AppState, mut v: ui.View<Msg>, title_style: ui.StyleId
         ui.kit.button(mut v, "btn-resolve-win", "解析最新可用 Windows x64 发布", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.ResolveWindowsWhisper)
         if !state.windows_x64_resolved.is_empty() {
             v.text("win-resolved", state.windows_x64_resolved, muted_style)
+        }
+    }
+
+    let ta_packs = tinyasr_model_packs()
+    ui.kit.card_titled(mut v, "tinyasr-card", "TinyASR (Telegram) 离线引擎与模型包", "HuggingFace 固定版本直链，下载后自动校验 SHA-256 并解压（含共享 Silero VAD）", .Default, .Dark) { mut v =>
+        v.row("ta-status-row", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("ta-status-txt", state.tinyasr_bin_status, muted_style)
+            ui.kit.button(mut v, "btn-check-ta", "刷新状态", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.CheckTinyAsrBin)
+        }
+        for i in 0..ta_packs.len() {
+            let pk = ta_packs[i]
+            v.row("ta-pack-$i", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.col("ta-pack-info-$i", ui.Box { gap: 2.0 }) { mut v =>
+                    v.text("ta-pack-name-$i", "${pk.id} [${pk.languages}]", title_style)
+                    v.text("ta-pack-desc-$i", pk.description, muted_style)
+                }
+                ui.kit.button(mut v, "ta-pack-dl-$i", "下载并校验", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.DownloadTinyAsrPack(pk.id.clone()))
+            }
         }
     }
 
