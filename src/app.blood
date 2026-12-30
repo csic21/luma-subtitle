@@ -11,16 +11,20 @@ pub enum TaskStatus {
     Failed
 }
 
-pub fn task_status_label(st: TaskStatus) -> str {
+pub fn task_status_label_loc(st: TaskStatus, locale: str) -> str {
     match st {
-        .Pending => "待处理"
-        .Extracting => "提取音频"
-        .Transcribing => "语音转写"
-        .Translating => "字幕翻译"
-        .PartialResumable => "部分完成 (可续翻)"
-        .Done => "已完成"
-        .Failed => "失败"
+        .Pending => tr(locale, "待处理", "Pending")
+        .Extracting => tr(locale, "提取音频", "Extracting")
+        .Transcribing => tr(locale, "语音转写", "Transcribing")
+        .Translating => tr(locale, "字幕翻译", "Translating")
+        .PartialResumable => tr(locale, "部分完成 (可续翻)", "Partial (Resumable)")
+        .Done => tr(locale, "已完成", "Done")
+        .Failed => tr(locale, "失败", "Failed")
     }
+}
+
+pub fn task_status_label(st: TaskStatus) -> str {
+    task_status_label_loc(st, "zh-CN")
 }
 
 pub fn task_status_tone(st: TaskStatus) -> ui.kit.BadgeTone {
@@ -33,12 +37,26 @@ pub fn task_status_tone(st: TaskStatus) -> ui.kit.BadgeTone {
     }
 }
 
+pub fn detect_source_kind(path: str) -> str {
+    let lower = path.lower()
+    if lower.ends_with(".srt") || lower.ends_with(".vtt") || lower.ends_with(".ass") || lower.ends_with(".json") {
+        "srt"
+    } else if lower.ends_with(".mp3") || lower.ends_with(".wav") || lower.ends_with(".m4a") || lower.ends_with(".flac") || lower.ends_with(".ogg") || lower.ends_with(".aac") {
+        "audio"
+    } else {
+        "video"
+    }
+}
+
 @derive(std.Eq, std.Show)
 pub struct MediaTask {
     pub id: u64
     pub media_path: str
+    pub source_kind: str = "video"
+    pub output_dir: str = ""
     pub work_dir: str
     pub status: TaskStatus = .Pending
+    pub selected: bool = false
     pub segments: Vec<SubtitleSegment> = []
     pub translations: Vec<TranslatedSegment> = []
     pub progress: f32 = 0.0
@@ -52,9 +70,10 @@ pub struct AppState {
     pub tasks: Vec<MediaTask> = []
     pub selected_task: u64 = 0
     pub selected_cue: u64 = 0
+    pub only_untranslated: bool = false
     pub next_task_id: u64 = 1
     pub logs: Vec<str> = []
-    pub status_banner: str = "就绪 — 原生 Blood 桌面端（零 Tauri / 零 WebView）"
+    pub status_banner: str = "就绪 — Luma Subtitle 原生工作台"
     pub windows_x64_resolved: str = ""
     pub prefer_cuda_release: bool = true
     pub update_status: str = "当前版本 v2.1.0（点击检查更新）"
@@ -64,6 +83,8 @@ pub struct AppState {
     pub update_has_new: bool = false
     // Editable fields
     pub manual_media_field: ui.TextField = ui.TextField {}
+    pub cue_filter_field: ui.TextField = ui.TextField {}
+    pub cue_source_field: ui.TextField = ui.TextField {}
     pub cue_edit_field: ui.TextField = ui.TextField {}
     pub ffmpeg_field: ui.TextField = ui.TextField { value: "ffmpeg" }
     pub whisper_bin_field: ui.TextField = ui.TextField { value: "whisper-cli" }
@@ -78,26 +99,53 @@ pub struct AppState {
     pub api_key_field: ui.TextField = ui.TextField {}
     pub model_field: ui.TextField = ui.TextField { value: "gpt-4o-mini" }
     pub target_lang_field: ui.TextField = ui.TextField { value: "简体中文" }
+    pub temperature_field: ui.TextField = ui.TextField { value: "0.2" }
     pub shard_size_field: ui.TextField = ui.TextField { value: "40" }
+    pub max_retries_field: ui.TextField = ui.TextField { value: "3" }
+    pub custom_prompt_field: ui.TextField = ui.TextField {}
 }
 
 pub enum Msg {
     SwitchTab(u64)
+    SetLocale(str)
+    SetUiTheme(str)
     PickMediaFiles
+    PickVideoFiles
+    PickAudioFiles
+    PickOutputDir
+    ResetOutputDir
     AddManualMedia
     SelectTask(u64)
+    OpenTaskDetail(u64)
+    ToggleTaskSelect(u64)
+    ToggleSelectAll
     RemoveTask(u64)
     ClearCompleted
+    RevealTaskDir(u64)
+    IncConcurrency
+    DecConcurrency
+    ToggleAutoStartNext
+    BatchTranscribe
+    BatchTranslate
+    BatchExport
+    BatchRemove
     RunTaskFull(u64)
     RunTaskTranscribe(u64)
     RunTaskTranslateResume(u64)
     ImportSubtitleFile
     ExportSubtitles
     SelectCue(u64)
+    PrevCue
+    NextCue
     ApplyCueEdit
+    AddCue
+    DeleteSelectedCue
+    ToggleUntranslatedOnly
     SetExportFormat(u64)
     SetBilingualMode(u64)
     SetAsrEngine(u64)
+    SetTargetLangPreset(str)
+    SetWhisperLangPreset(str)
     ToggleVad
     ToggleBaseUrlComplete
     TogglePreferCuda
@@ -112,6 +160,8 @@ pub enum Msg {
     DownloadLatestUpdate
     ClearLogs
     EditManualMedia(ui.FieldChange)
+    EditCueFilter(ui.FieldChange)
+    EditCueSource(ui.FieldChange)
     EditCueText(ui.FieldChange)
     EditFfmpeg(ui.FieldChange)
     EditWhisperBin(ui.FieldChange)
@@ -125,7 +175,41 @@ pub enum Msg {
     EditApiKey(ui.FieldChange)
     EditModel(ui.FieldChange)
     EditTargetLang(ui.FieldChange)
+    EditTemperature(ui.FieldChange)
     EditShardSize(ui.FieldChange)
+    EditMaxRetries(ui.FieldChange)
+    EditCustomPrompt(ui.FieldChange)
+}
+
+fn parse_temperature_text(raw: str) -> f64 {
+    let s = raw.trim()
+    if s.is_empty() {
+        return 0.2
+    }
+    let whole: u64 = 0
+    let frac: u64 = 0
+    let frac_scale: f64 = 1.0
+    let seen_dot = false
+    let any_digit = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '.' && !seen_dot {
+            seen_dot = true
+        } else if b >= '0' && b <= '9' {
+            any_digit = true
+            let d = (b - '0').to_u64()
+            if !seen_dot {
+                whole = whole * 10 + d
+            } else if frac_scale < 10000.0 {
+                frac = frac * 10 + d
+                frac_scale = frac_scale * 10.0
+            }
+        }
+    }
+    if !any_digit {
+        return 0.2
+    }
+    normalize_temperature(whole.to_f64() + (frac.to_f64() / frac_scale))
 }
 
 pub fn sync_fields_from_settings(mut state: AppState) {
@@ -141,11 +225,16 @@ pub fn sync_fields_from_settings(mut state: AppState) {
     state.api_key_field.set(state.settings.api_key)
     state.model_field.set(state.settings.model)
     state.target_lang_field.set(state.settings.target_language)
+    state.temperature_field.set("${state.settings.temperature}")
     state.shard_size_field.set("${state.settings.translation_shard_size}")
+    state.max_retries_field.set("${state.settings.max_retries}")
+    state.custom_prompt_field.set(state.settings.custom_prompt)
 }
 
 pub fn sync_settings_from_fields(mut state: AppState) {
     let parsed_shard = parse_u64_digits(state.shard_size_field.value) ?? DEFAULT_TRANSLATION_SHARD_SIZE
+    let parsed_retries = parse_u64_digits(state.max_retries_field.value) ?? 3
+    let parsed_temp = parse_temperature_text(state.temperature_field.value)
     state.settings = normalize_settings(Settings {
         asr_engine: state.settings.asr_engine.clone()
         ffmpeg_path: state.ffmpeg_field.value.clone()
@@ -161,12 +250,18 @@ pub fn sync_settings_from_fields(mut state: AppState) {
         base_url_is_complete: state.settings.base_url_is_complete
         api_key: state.api_key_field.value.clone()
         model: state.model_field.value.clone()
-        temperature: state.settings.temperature
+        temperature: parsed_temp
         target_language: state.target_lang_field.value.clone()
         translation_shard_size: parsed_shard
-        max_retries: state.settings.max_retries
+        max_retries: parsed_retries
         export_format: state.settings.export_format.clone()
         bilingual_mode: state.settings.bilingual_mode.clone()
+        output_dir: state.settings.output_dir.clone()
+        max_concurrency: state.settings.max_concurrency
+        auto_start_next: state.settings.auto_start_next
+        custom_prompt: state.custom_prompt_field.value.clone()
+        locale: state.settings.locale.clone()
+        ui_theme: state.settings.ui_theme.clone()
     })
 }
 
@@ -188,7 +283,7 @@ pub fn init_app_state() -> AppState needs { std.sys.Env, std.sys.Fs } {
         settings: loaded
         settings_path: path.clone()
         tinyasr_bin_status: ta_status
-        logs: ["[init] Luma Subtitle v2.1.0 (Blood Native UI) 已启动，配置路径: $path"]
+        logs: ["[init] Luma Subtitle v$APP_VERSION 已启动，配置路径: $path"]
     }
     sync_fields_from_settings(mut state)
     state
@@ -211,6 +306,28 @@ fn base_name(path: str) -> str {
     path.clone()
 }
 
+fn stem_name(path: str) -> str {
+    let name = base_name(path)
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' {
+            return name[0..i].clone()
+        }
+    }
+    name
+}
+
+fn effective_output_dir(task: MediaTask, settings: Settings) -> str {
+    if !task.output_dir.trim().is_empty() {
+        task.output_dir.trim().clone()
+    } else if !settings.output_dir.trim().is_empty() {
+        settings.output_dir.trim().clone()
+    } else {
+        parent_dir(task.media_path) ?? "."
+    }
+}
+
 pub fn add_task(mut state: AppState, media_path: str) {
     let trimmed = media_path.trim()
     if trimmed.is_empty() {
@@ -219,11 +336,15 @@ pub fn add_task(mut state: AppState, media_path: str) {
     let id = state.next_task_id
     state.next_task_id += 1
     let work_dir = "${parent_dir(trimmed) ?? "."}/.luma-work-$id"
+    let kind = detect_source_kind(trimmed)
     state.tasks.push(MediaTask {
         id: id
         media_path: trimmed.clone()
+        source_kind: kind
+        output_dir: state.settings.output_dir.clone()
         work_dir: work_dir
         status: .Pending
+        selected: false
         last_message: "已加入队列"
     })
     state.selected_task = state.tasks.len() - 1
@@ -232,17 +353,43 @@ pub fn add_task(mut state: AppState, media_path: str) {
 
 fn sync_cue_editor(mut state: AppState) {
     if state.selected_task >= state.tasks.len() {
+        state.cue_source_field.set("")
         state.cue_edit_field.set("")
         return
     }
     let task = state.tasks[state.selected_task]
     if state.selected_cue >= task.segments.len() {
+        state.cue_source_field.set("")
         state.cue_edit_field.set("")
         return
     }
     let seg = task.segments[state.selected_cue]
-    let current = find_translation(task.translations, seg.id) ?? seg.text
-    state.cue_edit_field.set(current)
+    state.cue_source_field.set(seg.text)
+    let current_tr = find_translation(task.translations, seg.id) ?? ""
+    state.cue_edit_field.set(current_tr)
+}
+
+fn export_task_to_dir(mut state: AppState, idx: u64) -> bool needs { std.sys.Fs } {
+    if idx >= state.tasks.len() || state.tasks[idx].segments.is_empty() {
+        return false
+    }
+    let task = state.tasks[idx]
+    let fmt = export_format_from_str(state.settings.export_format)
+    let mode = bilingual_mode_from_str(state.settings.bilingual_mode)
+    let ext = export_format_ext(fmt)
+    let out_dir = effective_output_dir(task, state.settings)
+    std.sys.Fs.make_dir_all(out_dir) catch { _ => () }
+    let out_path = "${strip_trailing_slashes(out_dir)}/${stem_name(task.media_path)}.$ext"
+    let rendered = render_subtitles(task.segments, task.translations, fmt, mode)
+    std.sys.Fs.write_atomic(out_path, std.bytes.of_str(rendered).view_of()) catch {
+        e => {
+            push_log(mut state, "[error] 导出失败 (${base_name(task.media_path)}): $e")
+            return false
+        }
+    }
+    state.tasks[idx].last_message = "已导出: ${base_name(out_path)}"
+    push_log(mut state, "[export] 已导出至: $out_path")
+    true
 }
 
 fn run_transcribe_for_task(mut state: AppState, idx: u64) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
@@ -320,6 +467,9 @@ fn run_translate_for_task(mut state: AppState, idx: u64) needs { HttpTransport, 
         state.tasks[idx].status = .Done
         state.tasks[idx].last_message = "翻译完成 (${outcome.completed_segments}/${outcome.total_segments}，断点恢复 ${outcome.resumed_from_checkpoint} 条)"
         push_log(mut state, "[translate] ${state.tasks[idx].last_message}")
+        if state.settings.auto_start_next {
+            let _ = export_task_to_dir(mut state, idx)
+        }
     } else {
         state.tasks[idx].status = .PartialResumable
         let msg = outcome.error_message ?? "翻译中断，可点击续翻继续"
@@ -330,6 +480,24 @@ fn run_translate_for_task(mut state: AppState, idx: u64) needs { HttpTransport, 
     sync_cue_editor(mut state)
 }
 
+fn count_selected_tasks(tasks: [MediaTask]) -> u64 {
+    let n: u64 = 0
+    for i in 0..tasks.len() {
+        if tasks[i].selected { n += 1 }
+    }
+    n
+}
+
+fn count_translated_cues(task: MediaTask) -> u64 {
+    let n: u64 = 0
+    for i in 0..task.segments.len() {
+        if find_translation(task.translations, task.segments[i].id) is .Some(t) && !t.trim().is_empty() {
+            n += 1
+        }
+    }
+    n
+}
+
 pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host, std.sys.Env, std.sys.Process, std.sys.Fs, HttpTransport, UpdateTransport } {
     match move msg {
         Msg.SwitchTab(tab) => {
@@ -338,6 +506,14 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
                 sync_cue_editor(mut state)
             }
         }
+        Msg.SetLocale(loc) => {
+            state.settings.locale = normalize_locale(loc)
+            save_settings(state.settings_path, state.settings) catch { _ => () }
+        }
+        Msg.SetUiTheme(th) => {
+            state.settings.ui_theme = normalize_ui_theme(th)
+            save_settings(state.settings_path, state.settings) catch { _ => () }
+        }
         Msg.PickMediaFiles => {
             let opts = luma_desktop.OpenFileOptions {
                 title: .Some("选择音视频文件")
@@ -345,16 +521,58 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
                 allowed_extensions: ["mp4", "mkv", "mov", "webm", "avi", "mp3", "wav", "m4a", "flac"]
             }
             let picked = luma_desktop.open_files(opts) catch {
-                e => {
-                    push_log(mut state, "[error] 打开文件选择器失败: $e")
-                    .None
-                }
+                e => { push_log(mut state, "[error] 打开文件选择器失败: $e"); .None }
             }
             if picked is .Some(paths) {
-                for i in 0..paths.len() {
-                    add_task(mut state, paths[i])
-                }
+                for i in 0..paths.len() { add_task(mut state, paths[i]) }
             }
+        }
+        Msg.PickVideoFiles => {
+            let opts = luma_desktop.OpenFileOptions {
+                title: .Some("选择视频文件")
+                allows_multiple: true
+                allowed_extensions: ["mp4", "mkv", "mov", "webm", "avi", "ts", "m4v"]
+            }
+            let picked = luma_desktop.open_files(opts) catch {
+                e => { push_log(mut state, "[error] 打开视频选择器失败: $e"); .None }
+            }
+            if picked is .Some(paths) {
+                for i in 0..paths.len() { add_task(mut state, paths[i]) }
+            }
+        }
+        Msg.PickAudioFiles => {
+            let opts = luma_desktop.OpenFileOptions {
+                title: .Some("选择音频文件")
+                allows_multiple: true
+                allowed_extensions: ["mp3", "wav", "m4a", "flac", "aac", "ogg", "opus"]
+            }
+            let picked = luma_desktop.open_files(opts) catch {
+                e => { push_log(mut state, "[error] 打开音频选择器失败: $e"); .None }
+            }
+            if picked is .Some(paths) {
+                for i in 0..paths.len() { add_task(mut state, paths[i]) }
+            }
+        }
+        Msg.PickOutputDir => {
+            let opts = luma_desktop.OpenFileOptions {
+                title: .Some("选择默认输出目录")
+                can_choose_files: false
+                can_choose_directories: true
+                allows_multiple: false
+            }
+            let picked = luma_desktop.open_files(opts) catch {
+                e => { push_log(mut state, "[error] 选择输出目录失败: $e"); .None }
+            }
+            if picked is .Some(paths) && !paths.is_empty() {
+                state.settings.output_dir = paths[0].trim().clone()
+                save_settings(state.settings_path, state.settings) catch { _ => () }
+                push_log(mut state, "[queue] 已设置输出目录: ${state.settings.output_dir}")
+            }
+        }
+        Msg.ResetOutputDir => {
+            state.settings.output_dir = ""
+            save_settings(state.settings_path, state.settings) catch { _ => () }
+            push_log(mut state, "[queue] 已重置为默认输出到素材所在目录")
         }
         Msg.AddManualMedia => {
             let p = state.manual_media_field.value.clone()
@@ -368,13 +586,31 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
                 sync_cue_editor(mut state)
             }
         }
+        Msg.OpenTaskDetail(idx) => {
+            if idx < state.tasks.len() {
+                state.selected_task = idx
+                state.selected_cue = 0
+                state.active_tab = 1
+                sync_cue_editor(mut state)
+            }
+        }
+        Msg.ToggleTaskSelect(idx) => {
+            if idx < state.tasks.len() {
+                state.tasks[idx].selected = !state.tasks[idx].selected
+            }
+        }
+        Msg.ToggleSelectAll => {
+            let all_sel = !state.tasks.is_empty() && count_selected_tasks(state.tasks) == state.tasks.len()
+            let next_sel = !all_sel
+            for i in 0..state.tasks.len() {
+                state.tasks[i].selected = next_sel
+            }
+        }
         Msg.RemoveTask(idx) => {
             if idx < state.tasks.len() {
                 let next: Vec<MediaTask> = []
                 for i in 0..state.tasks.len() {
-                    if i != idx {
-                        next.push(state.tasks[i].clone())
-                    }
+                    if i != idx { next.push(state.tasks[i].clone()) }
                 }
                 state.tasks = next
                 if state.selected_task >= state.tasks.len() && !state.tasks.is_empty() {
@@ -385,13 +621,79 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
         Msg.ClearCompleted => {
             let kept: Vec<MediaTask> = []
             for i in 0..state.tasks.len() {
-                if state.tasks[i].status != .Done {
-                    kept.push(state.tasks[i].clone())
-                }
+                if state.tasks[i].status != .Done { kept.push(state.tasks[i].clone()) }
             }
             state.tasks = kept
             state.selected_task = 0
             push_log(mut state, "[queue] 已清理已完成任务")
+        }
+        Msg.RevealTaskDir(idx) => {
+            if idx < state.tasks.len() {
+                let dir = effective_output_dir(state.tasks[idx], state.settings)
+                luma_desktop.reveal_file(dir) catch {
+                    e => { push_log(mut state, "[error] 打开目录失败: $e"); return }
+                }
+                push_log(mut state, "[queue] 已在文件管理器中打开: $dir")
+            }
+        }
+        Msg.IncConcurrency => {
+            state.settings.max_concurrency = normalize_concurrency(state.settings.max_concurrency + 1)
+            save_settings(state.settings_path, state.settings) catch { _ => () }
+        }
+        Msg.DecConcurrency => {
+            if state.settings.max_concurrency > 1 {
+                state.settings.max_concurrency = normalize_concurrency(state.settings.max_concurrency - 1)
+                save_settings(state.settings_path, state.settings) catch { _ => () }
+            }
+        }
+        Msg.ToggleAutoStartNext => {
+            state.settings.auto_start_next = !state.settings.auto_start_next
+            save_settings(state.settings_path, state.settings) catch { _ => () }
+        }
+        Msg.BatchTranscribe => {
+            let ran: u64 = 0
+            for i in 0..state.tasks.len() {
+                if state.tasks[i].selected {
+                    let ok = run_transcribe_for_task(mut state, i)
+                    if ok && state.settings.auto_start_next {
+                        run_translate_for_task(mut state, i)
+                    }
+                    ran += 1
+                }
+            }
+            if ran == 0 { push_log(mut state, "[queue] 请先勾选需要转写的任务") }
+        }
+        Msg.BatchTranslate => {
+            let ran: u64 = 0
+            for i in 0..state.tasks.len() {
+                if state.tasks[i].selected {
+                    run_translate_for_task(mut state, i)
+                    ran += 1
+                }
+            }
+            if ran == 0 { push_log(mut state, "[queue] 请先勾选需要翻译的任务") }
+        }
+        Msg.BatchExport => {
+            let exported: u64 = 0
+            for i in 0..state.tasks.len() {
+                if state.tasks[i].selected && export_task_to_dir(mut state, i) {
+                    exported += 1
+                }
+            }
+            if exported == 0 {
+                push_log(mut state, "[export] 未导出任何任务（请勾选含字幕的任务）")
+            } else {
+                push_log(mut state, "[export] 批量导出完成，共 $exported 个任务")
+            }
+        }
+        Msg.BatchRemove => {
+            let kept: Vec<MediaTask> = []
+            for i in 0..state.tasks.len() {
+                if !state.tasks[i].selected { kept.push(state.tasks[i].clone()) }
+            }
+            state.tasks = kept
+            state.selected_task = 0
+            push_log(mut state, "[queue] 已移除所选任务")
         }
         Msg.RunTaskFull(idx) => {
             if run_transcribe_for_task(mut state, idx) {
@@ -399,7 +701,10 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             }
         }
         Msg.RunTaskTranscribe(idx) => {
-            let _ = run_transcribe_for_task(mut state, idx)
+            let ok = run_transcribe_for_task(mut state, idx)
+            if ok && state.settings.auto_start_next {
+                run_translate_for_task(mut state, idx)
+            }
         }
         Msg.RunTaskTranslateResume(idx) => {
             run_translate_for_task(mut state, idx)
@@ -434,7 +739,9 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
                         add_task(mut state, p)
                         let last = state.tasks.len() - 1
                         let count = segs.len()
+                        state.tasks[last].source_kind = "srt"
                         state.tasks[last].segments = segs
+                        state.tasks[last].progress = 0.5
                         state.tasks[last].last_message = "已导入 $count 条字幕"
                         state.selected_task = last
                         state.selected_cue = 0
@@ -452,20 +759,18 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             let fmt = export_format_from_str(state.settings.export_format)
             let mode = bilingual_mode_from_str(state.settings.bilingual_mode)
             let ext = export_format_ext(fmt)
+            let task = state.tasks[state.selected_task]
+            let def_name = "${stem_name(task.media_path)}.$ext"
             let opts = luma_desktop.SaveFileOptions {
                 title: .Some("导出字幕")
-                default_name: .Some("subtitle.$ext")
+                default_name: .Some(def_name)
                 allowed_extensions: [ext.clone()]
             }
             let dest = luma_desktop.save_file(opts) catch { _ => .None }
             if dest is .Some(path) {
-                let task = state.tasks[state.selected_task]
                 let rendered = render_subtitles(task.segments, task.translations, fmt, mode)
                 std.sys.Fs.write_atomic(path, std.bytes.of_str(rendered).view_of()) catch {
-                    e => {
-                        push_log(mut state, "[error] 导出字幕失败: $e")
-                        return
-                    }
+                    e => { push_log(mut state, "[error] 导出字幕失败: $e"); return }
                 }
                 push_log(mut state, "[export] 已导出 ${ext.upper()} 字幕至: $path")
             }
@@ -474,19 +779,76 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             state.selected_cue = idx
             sync_cue_editor(mut state)
         }
+        Msg.PrevCue => {
+            if state.selected_cue > 0 {
+                state.selected_cue -= 1
+                sync_cue_editor(mut state)
+            }
+        }
+        Msg.NextCue => {
+            if state.selected_task < state.tasks.len() {
+                let len = state.tasks[state.selected_task].segments.len()
+                if state.selected_cue + 1 < len {
+                    state.selected_cue += 1
+                    sync_cue_editor(mut state)
+                }
+            }
+        }
         Msg.ApplyCueEdit => {
             if state.selected_task < state.tasks.len() {
                 let segs_len = state.tasks[state.selected_task].segments.len()
                 if state.selected_cue < segs_len {
                     let cue_id = state.tasks[state.selected_task].segments[state.selected_cue].id
-                    let new_text = normalize_subtitle_text(state.cue_edit_field.value)
-                    if !new_text.is_empty() {
-                        let updated: Vec<TranslatedSegment> = [TranslatedSegment { id: cue_id, text: new_text }]
-                        merge_translations(mut state.tasks[state.selected_task].translations, updated)
-                        push_log(mut state, "[edit] 已更新字幕 #$cue_id")
+                    let new_src = normalize_subtitle_text(state.cue_source_field.value)
+                    if !new_src.is_empty() {
+                        state.tasks[state.selected_task].segments[state.selected_cue].text = new_src
                     }
+                    let new_tr = normalize_subtitle_text(state.cue_edit_field.value)
+                    if !new_tr.is_empty() {
+                        let updated: Vec<TranslatedSegment> = [TranslatedSegment { id: cue_id, text: new_tr }]
+                        merge_translations(mut state.tasks[state.selected_task].translations, updated)
+                    }
+                    push_log(mut state, "[edit] 已更新字幕 #$cue_id 的原文与译文")
                 }
             }
+        }
+        Msg.AddCue => {
+            if state.selected_task < state.tasks.len() {
+                let segs = state.tasks[state.selected_task].segments
+                let next_id: u64 = if segs.is_empty() { 1 } else { segs[segs.len() - 1].id + 1 }
+                let start_ms: u64 = if segs.is_empty() { 0 } else { segs[segs.len() - 1].end_ms + 200 }
+                let end_ms: u64 = start_ms + 2500
+                state.tasks[state.selected_task].segments.push(SubtitleSegment {
+                    id: next_id
+                    start_ms: start_ms
+                    end_ms: end_ms
+                    text: "新字幕条目"
+                })
+                state.selected_cue = state.tasks[state.selected_task].segments.len() - 1
+                sync_cue_editor(mut state)
+                push_log(mut state, "[edit] 已新增字幕条目 #$next_id")
+            }
+        }
+        Msg.DeleteSelectedCue => {
+            if state.selected_task < state.tasks.len() {
+                let segs = state.tasks[state.selected_task].segments
+                if state.selected_cue < segs.len() {
+                    let drop_id = segs[state.selected_cue].id
+                    let next_segs: Vec<SubtitleSegment> = []
+                    for i in 0..segs.len() {
+                        if i != state.selected_cue { next_segs.push(segs[i].clone()) }
+                    }
+                    state.tasks[state.selected_task].segments = next_segs
+                    if state.selected_cue >= state.tasks[state.selected_task].segments.len() && !state.tasks[state.selected_task].segments.is_empty() {
+                        state.selected_cue = state.tasks[state.selected_task].segments.len() - 1
+                    }
+                    sync_cue_editor(mut state)
+                    push_log(mut state, "[edit] 已删除字幕条目 #$drop_id")
+                }
+            }
+        }
+        Msg.ToggleUntranslatedOnly => {
+            state.only_untranslated = !state.only_untranslated
         }
         Msg.SetExportFormat(choice) => {
             state.settings.export_format = match choice {
@@ -507,16 +869,21 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             state.settings.asr_engine = if idx == 1 { "tinyasr" } else { "whisper" }
             push_log(mut state, "[settings] 已切换本地转写引擎: ${state.settings.asr_engine}")
         }
+        Msg.SetTargetLangPreset(lang) => {
+            state.settings.target_language = lang.clone()
+            state.target_lang_field.set(lang)
+        }
+        Msg.SetWhisperLangPreset(lang) => {
+            state.settings.whisper_language = lang.clone()
+            state.whisper_lang_field.set(lang)
+        }
         Msg.ToggleVad => { state.settings.enable_vad = !state.settings.enable_vad }
         Msg.ToggleBaseUrlComplete => { state.settings.base_url_is_complete = !state.settings.base_url_is_complete }
         Msg.TogglePreferCuda => { state.prefer_cuda_release = !state.prefer_cuda_release }
         Msg.SaveSettings => {
             sync_settings_from_fields(mut state)
             save_settings(state.settings_path, state.settings) catch {
-                e => {
-                    push_log(mut state, "[error] 保存设置失败: $e")
-                    return
-                }
+                e => { push_log(mut state, "[error] 保存设置失败: $e"); return }
             }
             push_log(mut state, "[settings] 设置已保存到 ${state.settings_path}")
         }
@@ -632,15 +999,15 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
                         false
                     }
                 }
-                if ok {
-                    push_log(mut state, "[update] ${state.update_status}")
-                }
+                if ok { push_log(mut state, "[update] ${state.update_status}") }
             } else {
                 push_log(mut state, "[update] 请先点击检查更新以获取当前平台安装包信息")
             }
         }
         Msg.ClearLogs => { state.logs = [] }
         Msg.EditManualMedia(ch) => { let _ = state.manual_media_field.apply_change(ch) }
+        Msg.EditCueFilter(ch) => { let _ = state.cue_filter_field.apply_change(ch) }
+        Msg.EditCueSource(ch) => { let _ = state.cue_source_field.apply_change(ch) }
         Msg.EditCueText(ch) => { let _ = state.cue_edit_field.apply_change(ch) }
         Msg.EditFfmpeg(ch) => { let _ = state.ffmpeg_field.apply_change(ch) }
         Msg.EditWhisperBin(ch) => { let _ = state.whisper_bin_field.apply_change(ch) }
@@ -654,7 +1021,10 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
         Msg.EditApiKey(ch) => { let _ = state.api_key_field.apply_change(ch) }
         Msg.EditModel(ch) => { let _ = state.model_field.apply_change(ch) }
         Msg.EditTargetLang(ch) => { let _ = state.target_lang_field.apply_change(ch) }
+        Msg.EditTemperature(ch) => { let _ = state.temperature_field.apply_change(ch) }
         Msg.EditShardSize(ch) => { let _ = state.shard_size_field.apply_change(ch) }
+        Msg.EditMaxRetries(ch) => { let _ = state.max_retries_field.apply_change(ch) }
+        Msg.EditCustomPrompt(ch) => { let _ = state.custom_prompt_field.apply_change(ch) }
     }
 }
 
@@ -683,71 +1053,245 @@ fn bilingual_choice_index(mode_str: str) -> u64 {
 }
 
 pub fn draw_app(state: AppState, mut v: ui.View<Msg>) {
-    let title_style = v.style(ui.Style {})
-    let muted_style = v.style(ui.Style { opacity: 0.72 })
+    let pal = luma_palette(state.settings.ui_theme)
+    let loc = state.settings.locale.clone()
 
-    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }.with_pad_all(16.0)) { mut v =>
-        // Top bar
-        v.row("topbar", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.col("brand", ui.Box { gap: 2.0 }) { mut v =>
-                v.text("app-title", "Luma Subtitle · Blood Native", title_style)
-                v.text("app-sub", "零 Tauri / 零 WebView 原生桌面字幕工作台 (whisper.cpp / TinyASR + ffmpeg + 断点续翻)", muted_style)
+    let root_st = v.style(ui.Style { bg: .Some(pal.window_bg) })
+    let sidebar_st = v.style(ui.Style {
+        bg: .Some(pal.sidebar_bg)
+        border: .Some(pal.border)
+        border_w: 1.0
+    })
+    let brand_title_st = v.style(ui.Style {
+        color: .Some(pal.text)
+        font: ui.Font { size_pt: 15.5 }
+    })
+    let brand_sub_st = v.style(ui.Style {
+        color: .Some(pal.muted)
+        font: ui.Font { size_pt: 11.0 }
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(pal.muted)
+        font: ui.Font { size_pt: 12.0 }
+    })
+    let statusbar_st = v.style(ui.Style {
+        bg: .Some(pal.toolbar_bg)
+        border: .Some(pal.border)
+        border_w: 1.0
+        radius: 6.0
+    })
+
+    v.row("shell", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root_st }) { mut v =>
+        // Left Sidebar matching original Tauri AppLayout
+        v.col("sidebar", ui.Box { w: .Fixed { pt: 216.0 }, h: .Fill, gap: 12.0, justify: .SpaceBetween, style: sidebar_st }.with_pad_all(14.0)) { mut v =>
+            v.col("sidebar-top", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+                // Brand header with original vector Luma Logo Mark
+                v.row("brand-row", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                    draw_luma_logo_mark(mut v, "brand-logo", 34.0)
+                    v.col("brand-text", ui.Box { gap: 1.0 }) { mut v =>
+                        v.text("brand-name", "Luma Subtitle", brand_title_st)
+                        v.text("brand-tag", tr(loc, "字幕转写与翻译工作台", "Subtitle Workbench"), brand_sub_st)
+                    }
+                }
+
+                // Navigation links
+                v.col("nav-list", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    let q_lbl = "${tr(loc, "任务队列", "Task Queue")} (${state.tasks.len()})"
+                    luma_nav_item(mut v, "nav-0", q_lbl, state.active_tab == 0, pal, Msg.SwitchTab(0))
+                    luma_nav_item(mut v, "nav-1", tr(loc, "字幕与详情", "Subtitle Detail"), state.active_tab == 1, pal, Msg.SwitchTab(1))
+                    luma_nav_item(mut v, "nav-2", tr(loc, "设置", "Settings"), state.active_tab == 2, pal, Msg.SwitchTab(2))
+                    luma_nav_item(mut v, "nav-3", tr(loc, "模型与更新", "Models & Updates"), state.active_tab == 3, pal, Msg.SwitchTab(3))
+                    let log_lbl = "${tr(loc, "运行日志", "Logs")} (${state.logs.len()})"
+                    luma_nav_item(mut v, "nav-4", log_lbl, state.active_tab == 4, pal, Msg.SwitchTab(4))
+                }
             }
-            ui.kit.segments(mut v, "nav", ["任务队列", "字幕编辑", "引擎与API设置", "模型与工具", "运行日志"], state.active_tab, 520.0, .Dark) { idx => Msg.SwitchTab(idx) }
+
+            // Sidebar footer: Theme switcher + Locale switcher + version badge
+            v.col("sidebar-footer", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                v.text("theme-lbl", tr(loc, "外观主题", "Appearance"), brand_sub_st)
+                v.row("theme-row", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    luma_btn_pill(mut v, "th-light", tr(loc, "浅色", "Light"), !pal.is_dark, pal, Msg.SetUiTheme("light"))
+                    luma_btn_pill(mut v, "th-dark", tr(loc, "深色", "Dark"), pal.is_dark, pal, Msg.SetUiTheme("dark"))
+                }
+                v.text("lang-lbl", tr(loc, "界面语言", "Language"), brand_sub_st)
+                v.row("lang-row", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    luma_btn_pill(mut v, "loc-zh", "简体中文", normalize_locale(loc) == "zh-CN", pal, Msg.SetLocale("zh-CN"))
+                    luma_btn_pill(mut v, "loc-en", "English", normalize_locale(loc) == "en-US", pal, Msg.SetLocale("en-US"))
+                }
+                v.row("ver-row", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                    luma_badge(mut v, "sb-ver", "v$APP_VERSION", pal.accent_bg, pal.accent_ink, pal.primary)
+                    let eng = if asr_engine_from_str(state.settings.asr_engine) == .TinyAsr { "TinyASR" } else { "Whisper" }
+                    luma_badge(mut v, "sb-eng", eng, pal.success_bg, pal.success, pal.success)
+                }
+            }
         }
 
-        // Main content area
-        v.scroll("body", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
-            match state.active_tab {
-                0 => draw_tasks_tab(state, mut v, title_style, muted_style)
-                1 => draw_subtitles_tab(state, mut v, title_style, muted_style)
-                2 => draw_settings_tab(state, mut v, muted_style)
-                3 => draw_models_tab(state, mut v, title_style, muted_style)
-                _ => draw_logs_tab(state, mut v, muted_style)
+        // Main workbench content area
+        v.col("main-pane", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }.with_pad_all(16.0)) { mut v =>
+            v.scroll("body", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+                match state.active_tab {
+                    0 => draw_tasks_tab(state, mut v, pal, loc)
+                    1 => draw_subtitles_tab(state, mut v, pal, loc)
+                    2 => draw_settings_tab(state, mut v, pal, loc)
+                    3 => draw_models_tab(state, mut v, pal, loc)
+                    _ => draw_logs_tab(state, mut v, pal, loc)
+                }
             }
-        }
 
-        // Status bar
-        v.row("statusbar", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-            ui.kit.badge(mut v, "ver-badge", "v$APP_VERSION", .Ok, .Dark)
-            ui.kit.badge(mut v, "engine-badge", "Blood v0.0.27", .Accent, .Dark)
-            v.text("status-text", state.status_banner, muted_style)
+            // Compact bottom status bar
+            v.row("statusbar", ui.Box { w: .Fill, gap: 8.0, align: .Center, style: statusbar_st }.with_pad_xy(10.0, 6.0)) { mut v =>
+                luma_badge(mut v, "st-ver", "Luma v$APP_VERSION", pal.accent_bg, pal.accent_ink, pal.primary)
+                v.text("status-text", state.status_banner, muted_st)
+            }
         }
     }
 }
 
-fn draw_tasks_tab(state: AppState, mut v: ui.View<Msg>, title_style: ui.StyleId, muted_style: ui.StyleId) {
-    ui.kit.card_titled(mut v, "add-media-card", "添加音视频或字幕任务", "支持本地音视频批量入队，或直接导入 SRT/VTT/Whisper JSON 进行翻译与续翻", .Default, .Dark) { mut v =>
-        v.row("add-actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-            ui.kit.button(mut v, "btn-pick-media", "选择音视频文件", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.PickMediaFiles)
-            ui.kit.button(mut v, "btn-import-sub", "导入 SRT / VTT", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, Msg.ImportSubtitleFile)
-            ui.kit.button(mut v, "btn-clear-done", "清理已完成", ui.kit.ButtonStyle { kind: .Ghost }, .Dark, Msg.ClearCompleted)
-        }
-        v.row("manual-row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-            ui.kit.field(mut v, "manual-media", "手动输入文件路径", state.manual_media_field, .Dark) { move ch => Msg.EditManualMedia(ch) }
-            ui.kit.button(mut v, "btn-add-manual", "加入队列", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, Msg.AddManualMedia)
+fn draw_tasks_tab(state: AppState, mut v: ui.View<Msg>, pal: LumaPalette, loc: str) {
+    let text_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font { size_pt: 13.0 } })
+    let muted_st = v.style(ui.Style { color: .Some(pal.muted), font: ui.Font { size_pt: 12.0 } })
+    let h1_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font { size_pt: 18.0 } })
+
+    // Compute 4 KPI metrics matching original Tauri TaskMetricGrid
+    let total = state.tasks.len()
+    let busy: u64 = 0
+    let done: u64 = 0
+    let failed: u64 = 0
+    for i in 0..total {
+        match state.tasks[i].status {
+            .Extracting | .Transcribing | .Translating => { busy += 1 }
+            .Done => { done += 1 }
+            .Failed => { failed += 1 }
+            _ => ()
         }
     }
 
-    ui.kit.card_titled(mut v, "queue-card", "任务队列 (${state.tasks.len()})", "单个任务支持完整流水线、仅转写，或在翻译中断后一键续翻", .Default, .Dark) { mut v =>
+    // Page header
+    v.row("queue-hdr", ui.Box { w: .Fill, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.col("queue-hdr-left", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("queue-h1", tr(loc, "任务队列", "Task Queue"), h1_st)
+            v.text("queue-desc", tr(loc, "批量视频转写、翻译与 SRT/VTT/ASS 导出", "Batch video transcription, translation & subtitle export"), muted_st)
+        }
+        v.row("queue-import-btns", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            luma_btn_primary(mut v, "btn-new-video", tr(loc, "+ 新建视频", "+ Add Video"), pal, Msg.PickVideoFiles)
+            luma_btn_secondary(mut v, "btn-new-audio", tr(loc, "+ 新建音频", "+ Add Audio"), pal, Msg.PickAudioFiles)
+            luma_btn_secondary(mut v, "btn-import-srt", tr(loc, "导入 SRT/VTT", "Import SRT"), pal, Msg.ImportSubtitleFile)
+        }
+    }
+
+    // 4 KPI Metric Cards
+    let metric_cols: [ui.GridTrack; 4] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]
+    v.grid("metrics-grid", ui.Box { w: .Fill, gap: 10.0 }, metric_cols) { mut v =>
+        luma_metric_card(mut v, "m-all", tr(loc, "全部任务", "All Tasks"), "$total", pal.accent_ink, pal)
+        luma_metric_card(mut v, "m-busy", tr(loc, "进行中", "Running"), "$busy", pal.primary, pal)
+        luma_metric_card(mut v, "m-done", tr(loc, "已完成", "Completed"), "$done", pal.success, pal)
+        let fail_col = if failed > 0 { pal.danger } else { pal.muted }
+        luma_metric_card(mut v, "m-fail", tr(loc, "失败", "Failed"), "$failed", fail_col, pal)
+    }
+
+    // Toolbar Card: Output dir + Concurrency + Auto-start-next + Manual path + Batch selection
+    luma_card(mut v, "toolbar-card", pal) { mut v =>
+        v.row("tb-row-1", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("tb-out", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                luma_btn_secondary(mut v, "btn-pick-out", tr(loc, "输出目录", "Output Folder"), pal, Msg.PickOutputDir)
+                let out_label = if state.settings.output_dir.trim().is_empty() {
+                    tr(loc, "默认输出到素材所在目录", "Default: same folder as source")
+                } else {
+                    state.settings.output_dir.clone()
+                }
+                v.text("out-dir-val", out_label, muted_st)
+                if !state.settings.output_dir.trim().is_empty() {
+                    luma_btn_pill(mut v, "btn-reset-out", tr(loc, "恢复默认", "Reset"), false, pal, Msg.ResetOutputDir)
+                }
+            }
+            v.row("tb-queue-cfg", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text("conc-lbl", "${tr(loc, "并发", "Concurrency")}:", muted_st)
+                luma_btn_pill(mut v, "btn-conc-dec", "-", false, pal, Msg.DecConcurrency)
+                luma_badge(mut v, "conc-val", "${state.settings.max_concurrency}", pal.accent_bg, pal.accent_ink, pal.border)
+                luma_btn_pill(mut v, "btn-conc-inc", "+", false, pal, Msg.IncConcurrency)
+                luma_checkbox(mut v, "chk-auto-next", tr(loc, "自动下一链路", "Auto Chain"), state.settings.auto_start_next, pal, Msg.ToggleAutoStartNext)
+            }
+        }
+
+        v.row("tb-row-2", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            luma_field(mut v, "manual-media", tr(loc, "或手动输入音视频/字幕路径", "Or enter media/subtitle path"), state.manual_media_field, pal) { move ch => Msg.EditManualMedia(ch) }
+            luma_btn_secondary(mut v, "btn-add-manual", tr(loc, "加入队列", "Add Path"), pal, Msg.AddManualMedia)
+        }
+
+        // Batch selection bar
+        let sel_count = count_selected_tasks(state.tasks)
+        let all_sel = !state.tasks.is_empty() && sel_count == state.tasks.len()
+        v.row("tb-batch", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("tb-batch-left", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                luma_checkbox(mut v, "chk-sel-all", tr(loc, "全选", "Select All"), all_sel, pal, Msg.ToggleSelectAll)
+                if sel_count > 0 {
+                    luma_badge(mut v, "sel-cnt", "${tr(loc, "已选", "Selected")} $sel_count", pal.accent_bg, pal.accent_ink, pal.primary)
+                    luma_btn_secondary(mut v, "btn-batch-asr", tr(loc, "批量转写", "Transcribe"), pal, Msg.BatchTranscribe)
+                    luma_btn_secondary(mut v, "btn-batch-tr", tr(loc, "批量翻译", "Translate"), pal, Msg.BatchTranslate)
+                    luma_btn_primary(mut v, "btn-batch-exp", tr(loc, "批量导出", "Export"), pal, Msg.BatchExport)
+                    luma_btn_danger(mut v, "btn-batch-del", tr(loc, "批量移除", "Remove"), pal, Msg.BatchRemove)
+                } else {
+                    v.text("sel-hint", tr(loc, "勾选任务后可批量转写、翻译或导出", "Select tasks for batch transcribe, translate or export"), muted_st)
+                }
+            }
+            if done > 0 {
+                luma_btn_pill(mut v, "btn-clear-done", tr(loc, "清理已完成", "Clear Done"), false, pal, Msg.ClearCompleted)
+            }
+        }
+    }
+
+    // Task Queue Table Card
+    let q_title = "${tr(loc, "任务列表", "Queue")} · $total ${tr(loc, "条", "items")}"
+    luma_card_titled(mut v, "queue-card", q_title, tr(loc, "点击文件名进入任务详情与双栏字幕编辑", "Click a file name to open task detail & subtitle workbench"), pal) { mut v =>
         if state.tasks.is_empty() {
-            v.text("queue-empty", "当前队列为空，请先选择音视频文件或导入字幕。", muted_style)
+            v.text("queue-empty", tr(loc, "暂无任务 — 点击右上角「+ 新建视频 / + 新建音频 / 导入 SRT」开始。", "No tasks yet — click '+ Add Video', '+ Add Audio', or 'Import SRT' to start."), muted_st)
         } else {
+            let row_bg = v.style(ui.Style {
+                bg: .Some(pal.toolbar_bg)
+                border: .Some(pal.border)
+                border_w: 1.0
+                radius: 6.0
+            })
             for i in 0..state.tasks.len() {
                 let task = state.tasks[i]
-                v.col("task-$i", ui.Box { w: .Fill, gap: 6.0 }.with_pad_all(8.0)) { mut v =>
-                    v.row("task-hdr-$i", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                        v.text("task-name-$i", "#${task.id} ${base_name(task.media_path)}", title_style)
-                        ui.kit.badge(mut v, "task-st-$i", task_status_label(task.status), task_status_tone(task.status), .Dark)
+                let tr_cnt = count_translated_cues(task)
+                let st_bg = match task.status {
+                    .Done => pal.success_bg
+                    .Failed => pal.danger_bg
+                    .PartialResumable => pal.warn_bg
+                    .Extracting | .Transcribing | .Translating => pal.accent_bg
+                    .Pending => pal.secondary_bg
+                }
+                let st_fg = match task.status {
+                    .Done => pal.success
+                    .Failed => pal.danger
+                    .PartialResumable => pal.warn
+                    .Extracting | .Transcribing | .Translating => pal.accent_ink
+                    .Pending => pal.muted
+                }
+                v.col("task-row-$i", ui.Box { w: .Fill, gap: 6.0, style: row_bg }.with_pad_all(10.0)) { mut v =>
+                    v.row("task-top-$i", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.row("task-left-$i", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            luma_checkbox(mut v, "task-chk-$i", "", task.selected, pal, Msg.ToggleTaskSelect(i))
+                            luma_badge(mut v, "task-kind-$i", task.source_kind.upper(), pal.secondary_bg, pal.secondary_fg, pal.border)
+                            luma_btn_pill(mut v, "task-open-$i", "#${task.id} ${base_name(task.media_path)}", i == state.selected_task, pal, Msg.OpenTaskDetail(i))
+                        }
+                        v.row("task-right-$i", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            v.text("task-cues-$i", "${tr(loc, "字幕", "Cues")}: ${task.segments.len()} (${tr(loc, "已译", "Tr")} $tr_cnt)", muted_st)
+                            luma_badge(mut v, "task-st-$i", task_status_label_loc(task.status, loc), st_bg, st_fg, st_fg)
+                        }
                     }
-                    v.text("task-msg-$i", "${task.media_path} · ${task.last_message}", muted_style)
-                    ui.kit.progress_bar(mut v, "task-prog-$i", task.progress, 480.0, .Dark)
-                    v.row("task-ops-$i", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                        ui.kit.button(mut v, "btn-full-$i", "转写+翻译", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, Msg.RunTaskFull(i))
-                        ui.kit.button(mut v, "btn-asr-$i", "仅转写", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.RunTaskTranscribe(i))
-                        ui.kit.button(mut v, "btn-tr-$i", "翻译 / 续翻", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.RunTaskTranslateResume(i))
-                        ui.kit.button(mut v, "btn-view-$i", "查看字幕", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.SelectTask(i))
-                        ui.kit.button(mut v, "btn-del-$i", "移除", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, .Dark, Msg.RemoveTask(i))
+                    v.row("task-mid-$i", ui.Box { w: .Fill, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("task-msg-$i", task.last_message, text_st)
+                        luma_progress(mut v, "task-prog-$i", task.progress, 260.0, pal)
+                    }
+                    v.row("task-act-$i", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                        luma_btn_primary(mut v, "btn-full-$i", tr(loc, "一键转写+翻译", "Transcribe & Translate"), pal, Msg.RunTaskFull(i))
+                        luma_btn_secondary(mut v, "btn-asr-$i", tr(loc, "仅转写", "Transcribe"), pal, Msg.RunTaskTranscribe(i))
+                        luma_btn_secondary(mut v, "btn-tr-$i", tr(loc, "翻译 / 续翻", "Translate / Resume"), pal, Msg.RunTaskTranslateResume(i))
+                        luma_btn_pill(mut v, "btn-det-$i", tr(loc, "详情与字幕", "Detail"), false, pal, Msg.OpenTaskDetail(i))
+                        luma_btn_pill(mut v, "btn-dir-$i", tr(loc, "打开目录", "Reveal"), false, pal, Msg.RevealTaskDir(i))
+                        luma_btn_danger(mut v, "btn-del-$i", tr(loc, "移除", "Remove"), pal, Msg.RemoveTask(i))
                     }
                 }
             }
@@ -755,141 +1299,365 @@ fn draw_tasks_tab(state: AppState, mut v: ui.View<Msg>, title_style: ui.StyleId,
     }
 }
 
-fn draw_subtitles_tab(state: AppState, mut v: ui.View<Msg>, title_style: ui.StyleId, muted_style: ui.StyleId) {
-    ui.kit.card_titled(mut v, "export-card", "导出格式与双语模式", "支持 SRT / VTT / ASS 三种格式及单双语排布", .Default, .Dark) { mut v =>
-        v.row("fmt-row", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
-            ui.kit.segments(mut v, "fmt-seg", ["SRT", "VTT", "ASS"], format_choice_index(state.settings.export_format), 240.0, .Dark) { idx => Msg.SetExportFormat(idx) }
-            ui.kit.segments(mut v, "bi-seg", ["仅译文", "仅原文", "译文在上", "原文在上"], bilingual_choice_index(state.settings.bilingual_mode), 360.0, .Dark) { idx => Msg.SetBilingualMode(idx) }
-            ui.kit.button(mut v, "btn-export", "导出字幕文件", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.ExportSubtitles)
+fn draw_flow_step(mut v: ui.View<Msg>, key: str, num: str, label: str, done: bool, active: bool, pal: LumaPalette) {
+    let bg = if done { pal.success_bg } else if active { pal.accent_bg } else { pal.toolbar_bg }
+    let fg = if done { pal.success } else if active { pal.accent_ink } else { pal.muted }
+    let bd = if done { pal.success } else if active { pal.primary } else { pal.border }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border: .Some(bd)
+        border_w: 1.0
+        radius: 6.0
+        color: .Some(fg)
+        font: ui.Font { size_pt: 12.0 }
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let prefix = if done { "✓" } else { num }
+    v.text(key, "$prefix  $label", st)
+}
+
+fn draw_subtitles_tab(state: AppState, mut v: ui.View<Msg>, pal: LumaPalette, loc: str) {
+    let text_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font { size_pt: 13.0 } })
+    let muted_st = v.style(ui.Style { color: .Some(pal.muted), font: ui.Font { size_pt: 12.0 } })
+    let h1_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font { size_pt: 17.0 } })
+
+    // Export Format & Bilingual Bar
+    luma_card(mut v, "export-bar", pal) { mut v =>
+        v.row("exp-top", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("exp-fmts", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                v.text("exp-fmt-lbl", "${tr(loc, "导出格式", "Format")}:", muted_st)
+                let fi = format_choice_index(state.settings.export_format)
+                luma_btn_pill(mut v, "fmt-srt", "SRT", fi == 0, pal, Msg.SetExportFormat(0))
+                luma_btn_pill(mut v, "fmt-vtt", "VTT", fi == 1, pal, Msg.SetExportFormat(1))
+                luma_btn_pill(mut v, "fmt-ass", "ASS", fi == 2, pal, Msg.SetExportFormat(2))
+            }
+            v.row("exp-bi", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                v.text("exp-bi-lbl", "${tr(loc, "排布", "Layout")}:", muted_st)
+                let bi = bilingual_choice_index(state.settings.bilingual_mode)
+                luma_btn_pill(mut v, "bi-0", tr(loc, "仅译文", "Translated"), bi == 0, pal, Msg.SetBilingualMode(0))
+                luma_btn_pill(mut v, "bi-1", tr(loc, "仅原文", "Source"), bi == 1, pal, Msg.SetBilingualMode(1))
+                luma_btn_pill(mut v, "bi-2", tr(loc, "译文在上", "Tr Top"), bi == 2, pal, Msg.SetBilingualMode(2))
+                luma_btn_pill(mut v, "bi-3", tr(loc, "原文在上", "Src Top"), bi == 3, pal, Msg.SetBilingualMode(3))
+                luma_btn_primary(mut v, "btn-export", tr(loc, "导出字幕", "Export"), pal, Msg.ExportSubtitles)
+            }
         }
     }
 
-    if state.selected_task >= state.tasks.len() || state.tasks[state.selected_task].segments.is_empty() {
-        ui.kit.card_titled(mut v, "sub-empty-card", "字幕预览与编辑", "当前没有选中的字幕数据", .Subtle, .Dark) { mut v =>
-            v.text("sub-empty", "请先在「任务队列」中完成转写或导入 SRT / VTT 文件。", muted_style)
+    if state.selected_task >= state.tasks.len() {
+        luma_card_titled(mut v, "sub-empty-card", tr(loc, "字幕工作台与任务详情", "Subtitle Workbench"), tr(loc, "当前没有选中任务", "No task selected"), pal) { mut v =>
+            v.text("sub-empty-tip", tr(loc, "请先在「任务队列」中添加视频/音频或导入 SRT/VTT 字幕。", "Add a video/audio task or import an SRT/VTT file from the Task Queue first."), muted_st)
+            luma_btn_primary(mut v, "btn-go-queue", tr(loc, "返回任务队列", "Go to Task Queue"), pal, Msg.SwitchTab(0))
         }
         return
     }
 
     let task = state.tasks[state.selected_task]
-    ui.kit.card_titled(mut v, "cue-edit-card", "编辑当前选中字幕", "选中下方任意条目后修改译文并点击应用", .Default, .Dark) { mut v =>
-        v.row("cue-edit-row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-            ui.kit.field(mut v, "cue-editor", "当前字幕译文", state.cue_edit_field, .Dark) { move ch => Msg.EditCueText(ch) }
-            ui.kit.button(mut v, "btn-apply-cue", "应用修改", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.ApplyCueEdit)
+    let seg_cnt = task.segments.len()
+    let tr_cnt = count_translated_cues(task)
+
+    // 4-Step Flow Strip matching original Tauri TaskFlowStrip
+    let step1_done = true
+    let step2_done = seg_cnt > 0
+    let step3_done = seg_cnt > 0 && tr_cnt >= seg_cnt
+    let step4_done = task.status == .Done && step3_done
+    let flow_cols: [ui.GridTrack; 4] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]
+    v.grid("flow-strip", ui.Box { w: .Fill, gap: 8.0 }, flow_cols) { mut v =>
+        draw_flow_step(mut v, "fl-1", "1", tr(loc, "素材导入", "Import"), step1_done, false, pal)
+        draw_flow_step(mut v, "fl-2", "2", tr(loc, "语音转写", "Transcribe"), step2_done, !step2_done, pal)
+        draw_flow_step(mut v, "fl-3", "3", tr(loc, "字幕翻译", "Translate"), step3_done, step2_done && !step3_done, pal)
+        draw_flow_step(mut v, "fl-4", "4", tr(loc, "导出字幕", "Export"), step4_done, step3_done && !step4_done, pal)
+    }
+
+    // Task Detail Summary Card
+    luma_card(mut v, "task-detail-card", pal) { mut v =>
+        v.row("td-hdr", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.col("td-info", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("td-name", "#${task.id}  ${base_name(task.media_path)}", h1_st)
+                v.text("td-path", "${tr(loc, "路径", "Path")}: ${task.media_path}  ·  ${tr(loc, "输出", "Out")}: ${effective_output_dir(task, state.settings)}", muted_st)
+            }
+            v.row("td-acts", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                luma_btn_secondary(mut v, "td-asr", tr(loc, "转写", "Transcribe"), pal, Msg.RunTaskTranscribe(state.selected_task))
+                luma_btn_secondary(mut v, "td-tr", tr(loc, "翻译/续翻", "Translate"), pal, Msg.RunTaskTranslateResume(state.selected_task))
+                luma_btn_pill(mut v, "td-dir", tr(loc, "打开目录", "Reveal"), false, pal, Msg.RevealTaskDir(state.selected_task))
+            }
         }
     }
 
-    ui.kit.card_titled(mut v, "cue-list-card", "字幕列表 (${task.segments.len()} 条 · 已译 ${task.translations.len()} 条)", "点击条目切换到上方编辑框", .Default, .Dark) { mut v =>
-        let max_show = if task.segments.len() > 80 { 80 } else { task.segments.len() }
-        for i in 0..max_show {
-            let seg = task.segments[i]
-            let tr = find_translation(task.translations, seg.id) ?? "（尚未翻译）"
-            v.row("cue-row-$i", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                v.col("cue-txt-$i", ui.Box { gap: 2.0 }) { mut v =>
-                    v.text("cue-t-$i", "#${seg.id}  ${format_srt_time(seg.start_ms)} --> ${format_srt_time(seg.end_ms)}", muted_style)
-                    v.text("cue-src-$i", "原文: ${seg.text}", title_style)
-                    v.text("cue-tr-$i", "译文: $tr", muted_style)
+    // Dual-field Cue Editor Card (BOTH Source Text & Translated Text)
+    luma_card_titled(
+        mut v,
+        "cue-edit-card",
+        tr(loc, "双栏字幕编辑器（原文 + 译文）", "Dual Subtitle Editor (Source + Translation)"),
+        tr(loc, "支持直接校对原文字幕与译文字幕、增删条目与快捷翻页", "Edit both source and translated text, add/delete cues, or step through cues"),
+        pal,
+    ) { mut v =>
+        if seg_cnt > 0 && state.selected_cue < seg_cnt {
+            let cur = task.segments[state.selected_cue]
+            let tc = "${format_srt_time(cur.start_ms)} --> ${format_srt_time(cur.end_ms)}"
+            v.row("cue-nav", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.row("cue-meta", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    luma_badge(mut v, "cue-id-b", "#${cur.id}", pal.accent_bg, pal.accent_ink, pal.primary)
+                    v.text("cue-tc", tc, muted_st)
+                    v.text("cue-pos", "(${state.selected_cue + 1}/$seg_cnt)", muted_st)
                 }
-                ui.kit.button(mut v, "cue-sel-$i", "编辑", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.SelectCue(i))
+                v.row("cue-step", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    luma_btn_pill(mut v, "btn-prev-cue", tr(loc, "上一条", "Prev"), false, pal, Msg.PrevCue)
+                    luma_btn_pill(mut v, "btn-next-cue", tr(loc, "下一条", "Next"), false, pal, Msg.NextCue)
+                    luma_btn_pill(mut v, "btn-add-cue", tr(loc, "+ 新增条目", "+ Add Cue"), false, pal, Msg.AddCue)
+                    luma_btn_danger(mut v, "btn-del-cue", tr(loc, "删除此条", "Delete"), pal, Msg.DeleteSelectedCue)
+                }
             }
-        }
-    }
-}
-
-fn draw_settings_tab(state: AppState, mut v: ui.View<Msg>, muted_style: ui.StyleId) {
-    ui.kit.card_titled(mut v, "asr-cfg-card", "FFmpeg 与本地语音识别引擎配置", "支持 whisper.cpp 与 Telegram TinyASR 双引擎切换", .Default, .Dark) { mut v =>
-        ui.kit.segments(mut v, "asr-eng", ["Whisper.cpp", "TinyASR (Telegram)"], asr_engine_choice_index(state.settings.asr_engine), 320.0, .Dark) { idx => Msg.SetAsrEngine(idx) }
-        ui.kit.field(mut v, "f-ffmpeg", "FFmpeg 可执行文件路径", state.ffmpeg_field, .Dark) { move ch => Msg.EditFfmpeg(ch) }
-        if asr_engine_from_str(state.settings.asr_engine) == .TinyAsr {
-            ui.kit.field(mut v, "f-tbin", "tinyasr-cli 可执行文件路径（留空或默认自动发现）", state.tinyasr_bin_field, .Dark) { move ch => Msg.EditTinyAsrBin(ch) }
-            ui.kit.field(mut v, "f-tdir", "TinyASR 模型目录（留空使用默认配置目录/tinyasr）", state.tinyasr_model_dir_field, .Dark) { move ch => Msg.EditTinyAsrModelDir(ch) }
-            ui.kit.field(mut v, "f-tlang", "TinyASR 源语言代码 (en / zh / ja / ko / fr / de / es / it / pt / yue)", state.tinyasr_lang_field, .Dark) { move ch => Msg.EditTinyAsrLang(ch) }
-            v.text("tinyasr-status-hint", state.tinyasr_bin_status, muted_style)
+            luma_field(mut v, "cue-src-ed", tr(loc, "原文字幕 (Source)", "Source Subtitle"), state.cue_source_field, pal) { move ch => Msg.EditCueSource(ch) }
+            luma_field(mut v, "cue-tr-ed", tr(loc, "译文字幕 (Translation)", "Translated Subtitle"), state.cue_edit_field, pal) { move ch => Msg.EditCueText(ch) }
+            v.row("cue-save-row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                luma_btn_primary(mut v, "btn-apply-cue", tr(loc, "保存原文与译文", "Save Cue"), pal, Msg.ApplyCueEdit)
+            }
         } else {
-            ui.kit.field(mut v, "f-wbin", "whisper-cli 可执行文件路径", state.whisper_bin_field, .Dark) { move ch => Msg.EditWhisperBin(ch) }
-            ui.kit.field(mut v, "f-wmodel", "Whisper 模型路径 (ggml-*.bin)", state.whisper_model_field, .Dark) { move ch => Msg.EditWhisperModel(ch) }
-            ui.kit.field(mut v, "f-wlang", "源语言代码 (auto / en / ja / zh)", state.whisper_lang_field, .Dark) { move ch => Msg.EditWhisperLang(ch) }
-            ui.kit.switch(mut v, "sw-vad", "启用 Silero VAD 语音活动检测", state.settings.enable_vad, Msg.ToggleVad, .Dark)
-            ui.kit.field(mut v, "f-vad", "Silero VAD 模型路径", state.vad_model_field, .Dark) { move ch => Msg.EditVadModel(ch) }
-        }
-    }
-
-    ui.kit.card_titled(mut v, "llm-cfg-card", "OpenAI 兼容翻译接口配置", "通过系统 curl 走标准操作系统 TLS，支持 OpenAI / DeepSeek / Qwen / Ollama / LM Studio", .Default, .Dark) { mut v =>
-        ui.kit.field(mut v, "f-url", "Base URL (如 https://api.openai.com 或 http://127.0.0.1:11434)", state.base_url_field, .Dark) { move ch => Msg.EditBaseUrl(ch) }
-        ui.kit.switch(mut v, "sw-complete", "Base URL 已包含完整 /chat/completions 路径", state.settings.base_url_is_complete, Msg.ToggleBaseUrlComplete, .Dark)
-        ui.kit.field(mut v, "f-key", "API Key (本地 Ollama / LM Studio 可留空)", state.api_key_field, .Dark) { move ch => Msg.EditApiKey(ch) }
-        ui.kit.field(mut v, "f-model", "翻译模型名称", state.model_field, .Dark) { move ch => Msg.EditModel(ch) }
-        ui.kit.field(mut v, "f-tlang", "目标语言", state.target_lang_field, .Dark) { move ch => Msg.EditTargetLang(ch) }
-        ui.kit.field(mut v, "f-shard", "分片大小 (每批字幕条数，默认 40)", state.shard_size_field, .Dark) { move ch => Msg.EditShardSize(ch) }
-        v.text("cfg-path-note", "配置文件路径: ${state.settings_path}", muted_style)
-        v.row("cfg-actions", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-            ui.kit.button(mut v, "btn-save-cfg", "保存配置", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.SaveSettings)
-            ui.kit.button(mut v, "btn-reload-cfg", "重新加载", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, Msg.ReloadSettings)
-        }
-    }
-}
-
-fn draw_models_tab(state: AppState, mut v: ui.View<Msg>, title_style: ui.StyleId, muted_style: ui.StyleId) {
-    ui.kit.card_titled(mut v, "updater-card", "应用更新 (当前 v$APP_VERSION)", "通过系统 curl 读取 GitHub Releases update.json 并校验 SHA-256", .Default, .Dark) { mut v =>
-        v.text("upd-status", state.update_status, title_style)
-        if !state.update_notes.trim().is_empty() {
-            v.text("upd-notes", "更新说明: ${state.update_notes}", muted_style)
-        }
-        v.row("upd-actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-            ui.kit.button(mut v, "btn-check-upd", "检查更新", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.CheckForUpdate)
-            ui.kit.button(mut v, "btn-open-upd", "打开下载页", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, Msg.OpenUpdatePage)
-            if state.update_asset is .Some(_) {
-                ui.kit.button(mut v, "btn-dl-upd", "下载并校验更新包", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, Msg.DownloadLatestUpdate)
+            v.row("cue-empty-act", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text("cue-no-data", tr(loc, "当前任务暂无字幕条目，可点击上方「转写」或手动新增。", "No subtitle cues yet — run Transcribe or add a cue manually."), muted_st)
+                luma_btn_secondary(mut v, "btn-add-first-cue", tr(loc, "+ 新增字幕条目", "+ Add Cue"), pal, Msg.AddCue)
             }
         }
     }
 
-    ui.kit.card_titled(mut v, "win-whisper-card", "whisper.cpp Windows x64 Nightly 选包器", "自动跳过无附件的正式版（如 v1.9.4），从近期带 x64 附件的 nightly 发布中挑选", .Default, .Dark) { mut v =>
-        ui.kit.switch(mut v, "sw-cuda", "优先选择 CUDA (cuBLAS) Windows x64 包", state.prefer_cuda_release, Msg.TogglePreferCuda, .Dark)
-        ui.kit.button(mut v, "btn-resolve-win", "解析最新可用 Windows x64 发布", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.ResolveWindowsWhisper)
-        if !state.windows_x64_resolved.is_empty() {
-            v.text("win-resolved", state.windows_x64_resolved, muted_style)
+    // Cue Search/Filter + List Card
+    let list_title = "${tr(loc, "字幕条目列表", "Subtitle Cues")} ($seg_cnt · ${tr(loc, "已译", "Translated")} $tr_cnt)"
+    luma_card_titled(mut v, "cue-list-card", list_title, tr(loc, "支持关键词搜索与筛选未翻译条目，点击任意条目载入编辑器", "Filter by keyword or untranslated status; click any cue to edit"), pal) { mut v =>
+        v.row("cue-filter-row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            luma_field(mut v, "cue-filter-in", tr(loc, "搜索原文或译文关键词", "Search source or translation"), state.cue_filter_field, pal) { move ch => Msg.EditCueFilter(ch) }
+            luma_checkbox(mut v, "chk-untr", tr(loc, "仅看未翻译", "Untranslated Only"), state.only_untranslated, pal, Msg.ToggleUntranslatedOnly)
+        }
+        let q = state.cue_filter_field.value.trim().lower()
+        let shown: u64 = 0
+        for i in 0..seg_cnt {
+            if shown >= 100 { break }
+            let seg = task.segments[i]
+            let tr_text = find_translation(task.translations, seg.id) ?? ""
+            let is_untr = tr_text.trim().is_empty()
+            if state.only_untranslated && !is_untr {
+                continue
+            }
+            if !q.is_empty() && !seg.text.lower().contains(q) && !tr_text.lower().contains(q) {
+                continue
+            }
+            shown += 1
+            let active = i == state.selected_cue
+            let cue_st = v.style(ui.Style {
+                bg: .Some(if active { pal.accent_bg } else { pal.toolbar_bg })
+                border: .Some(if active { pal.primary } else { pal.border })
+                border_w: 1.0
+                radius: 6.0
+            })
+            let tc = "${format_srt_time(seg.start_ms)} --> ${format_srt_time(seg.end_ms)}"
+            v.row("cue-row-$i", ui.Box { w: .Fill, gap: 10.0, align: .Center, justify: .SpaceBetween, style: cue_st }.with_pad_xy(10.0, 6.0)) { mut v =>
+                v.col("cue-body-$i", ui.Box { gap: 2.0 }) { mut v =>
+                    v.text("cue-tc-$i", "#${seg.id}  $tc", muted_st)
+                    v.text("cue-src-$i", seg.text, text_st)
+                    if !is_untr {
+                        let tr_st = v.style(ui.Style { color: .Some(pal.accent_ink), font: ui.Font { size_pt: 12.5 } })
+                        v.text("cue-tr-$i", tr_text, tr_st)
+                    }
+                }
+                luma_btn_pill(mut v, "cue-sel-$i", if active { tr(loc, "编辑中", "Editing") } else { tr(loc, "编辑", "Edit") }, active, pal, Msg.SelectCue(i))
+            }
+        }
+        if shown == 0 && seg_cnt > 0 {
+            v.text("cue-no-match", tr(loc, "没有匹配当前筛选条件的字幕条目。", "No cues match the current filter."), muted_st)
+        }
+    }
+}
+
+fn draw_settings_tab(state: AppState, mut v: ui.View<Msg>, pal: LumaPalette, loc: str) {
+    let muted_st = v.style(ui.Style { color: .Some(pal.muted), font: ui.Font { size_pt: 12.0 } })
+    let h1_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font { size_pt: 17.0 } })
+
+    v.row("set-hdr", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.text("set-h1", tr(loc, "引擎与翻译设置", "Settings"), h1_st)
+        v.row("set-actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            luma_btn_primary(mut v, "btn-save-cfg", tr(loc, "保存配置", "Save Settings"), pal, Msg.SaveSettings)
+            luma_btn_secondary(mut v, "btn-reload-cfg", tr(loc, "重新加载", "Reload"), pal, Msg.ReloadSettings)
         }
     }
 
-    let ta_packs = tinyasr_model_packs()
-    ui.kit.card_titled(mut v, "tinyasr-card", "TinyASR (Telegram) 离线引擎与模型包", "HuggingFace 固定版本直链，下载后自动校验 SHA-256 并解压（含共享 Silero VAD）", .Default, .Dark) { mut v =>
-        v.row("ta-status-row", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.text("ta-status-txt", state.tinyasr_bin_status, muted_style)
-            ui.kit.button(mut v, "btn-check-ta", "刷新状态", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.CheckTinyAsrBin)
+    // Card 1: Local ASR Engine (Whisper.cpp + Telegram TinyASR)
+    luma_card_titled(
+        mut v,
+        "local-asr-card",
+        tr(loc, "本地语音识别引擎（whisper.cpp / Telegram TinyASR）", "Local ASR Engine (whisper.cpp / Telegram TinyASR)"),
+        tr(loc, "纯原生离线转写，零 Python / 零 WebView 依赖", "Native offline transcription with zero Python dependencies"),
+        pal,
+    ) { mut v =>
+        let eng_idx = asr_engine_choice_index(state.settings.asr_engine)
+        v.row("asr-eng-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text("asr-eng-lbl", "${tr(loc, "识别引擎", "Engine")}:", muted_st)
+            luma_btn_pill(mut v, "eng-whisper", "whisper.cpp", eng_idx == 0, pal, Msg.SetAsrEngine(0))
+            luma_btn_pill(mut v, "eng-tinyasr", "Telegram TinyASR", eng_idx == 1, pal, Msg.SetAsrEngine(1))
         }
+        luma_field(mut v, "f-ffmpeg", "ffmpeg 路径 / Path", state.ffmpeg_field, pal) { move ch => Msg.EditFfmpeg(ch) }
+        if eng_idx == 1 {
+            luma_field(mut v, "f-ta-bin", "tinyasr-cli 路径 / Path", state.tinyasr_bin_field, pal) { move ch => Msg.EditTinyAsrBin(ch) }
+            luma_field(mut v, "f-ta-dir", tr(loc, "TinyASR 模型目录（留空使用默认目录）", "TinyASR Model Directory (blank = default)"), state.tinyasr_model_dir_field, pal) { move ch => Msg.EditTinyAsrModelDir(ch) }
+            luma_field(mut v, "f-ta-lang", tr(loc, "TinyASR 识别语言 (en / ru / es / fr / de / it / uk)", "TinyASR Language"), state.tinyasr_lang_field, pal) { move ch => Msg.EditTinyAsrLang(ch) }
+            v.row("ta-check-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                luma_btn_secondary(mut v, "btn-check-ta", tr(loc, "检测 TinyASR 环境", "Check TinyASR"), pal, Msg.CheckTinyAsrBin)
+                v.text("ta-stat", state.tinyasr_bin_status, muted_st)
+            }
+        } else {
+            luma_field(mut v, "f-wbin", "whisper-cli 路径 / Path", state.whisper_bin_field, pal) { move ch => Msg.EditWhisperBin(ch) }
+            luma_field(mut v, "f-wmodel", tr(loc, "Whisper 模型路径 (.bin)", "Whisper Model Path (.bin)"), state.whisper_model_field, pal) { move ch => Msg.EditWhisperModel(ch) }
+            luma_field(mut v, "f-wlang", tr(loc, "识别语言 (auto / zh / en / ja / ko ...)", "Source Language"), state.whisper_lang_field, pal) { move ch => Msg.EditWhisperLang(ch) }
+            v.row("wlang-presets", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                v.text("wl-lbl", tr(loc, "常用源语言:", "Presets:"), muted_st)
+                let cur_wl = state.whisper_lang_field.value.trim()
+                luma_btn_pill(mut v, "wl-auto", "auto", cur_wl == "auto", pal, Msg.SetWhisperLangPreset("auto"))
+                luma_btn_pill(mut v, "wl-zh", "zh", cur_wl == "zh", pal, Msg.SetWhisperLangPreset("zh"))
+                luma_btn_pill(mut v, "wl-en", "en", cur_wl == "en", pal, Msg.SetWhisperLangPreset("en"))
+                luma_btn_pill(mut v, "wl-ja", "ja", cur_wl == "ja", pal, Msg.SetWhisperLangPreset("ja"))
+                luma_btn_pill(mut v, "wl-ko", "ko", cur_wl == "ko", pal, Msg.SetWhisperLangPreset("ko"))
+                luma_btn_pill(mut v, "wl-de", "de", cur_wl == "de", pal, Msg.SetWhisperLangPreset("de"))
+                luma_btn_pill(mut v, "wl-fr", "fr", cur_wl == "fr", pal, Msg.SetWhisperLangPreset("fr"))
+                luma_btn_pill(mut v, "wl-es", "es", cur_wl == "es", pal, Msg.SetWhisperLangPreset("es"))
+            }
+            luma_field(mut v, "f-vad", tr(loc, "Silero VAD 模型路径（可选）", "Silero VAD Model Path (Optional)"), state.vad_model_field, pal) { move ch => Msg.EditVadModel(ch) }
+            luma_checkbox(mut v, "btn-vad-toggle", tr(loc, "启用 Silero VAD 语音活动检测", "Enable Silero VAD"), state.settings.enable_vad, pal, Msg.ToggleVad)
+        }
+    }
+
+    // Card 2: Translation API, Target Language Presets, Temperature & Custom Prompt
+    luma_card_titled(
+        mut v,
+        "api-card",
+        tr(loc, "字幕翻译 API 与质量参数", "Translation API & Quality"),
+        tr(loc, "兼容 OpenAI / DeepSeek / Qwen / 本地 Ollama 等 /v1/chat/completions 接口，内置分片断点续翻", "OpenAI-compatible /v1/chat/completions with shard checkpoint resume"),
+        pal,
+    ) { mut v =>
+        luma_field(mut v, "f-base-url", "API Base URL", state.base_url_field, pal) { move ch => Msg.EditBaseUrl(ch) }
+        luma_checkbox(mut v, "btn-url-complete", tr(loc, "Base URL 已是完整路径（不再自动拼接 /v1/chat/completions）", "Base URL is already a full endpoint"), state.settings.base_url_is_complete, pal, Msg.ToggleBaseUrlComplete)
+        luma_field(mut v, "f-api-key", "API Key", state.api_key_field, pal) { move ch => Msg.EditApiKey(ch) }
+        luma_field(mut v, "f-model", tr(loc, "模型名称 (Model)", "Model Name"), state.model_field, pal) { move ch => Msg.EditModel(ch) }
+        luma_field(mut v, "f-target-lang", tr(loc, "目标翻译语言", "Target Language"), state.target_lang_field, pal) { move ch => Msg.EditTargetLang(ch) }
+        v.row("tlang-presets", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.text("tl-lbl", tr(loc, "快捷目标语言:", "Presets:"), muted_st)
+            let cur_tl = state.target_lang_field.value.trim()
+            luma_btn_pill(mut v, "tl-zh", "简体中文", cur_tl == "简体中文", pal, Msg.SetTargetLangPreset("简体中文"))
+            luma_btn_pill(mut v, "tl-tw", "繁体中文", cur_tl == "繁体中文", pal, Msg.SetTargetLangPreset("繁体中文"))
+            luma_btn_pill(mut v, "tl-en", "English", cur_tl == "English", pal, Msg.SetTargetLangPreset("English"))
+            luma_btn_pill(mut v, "tl-ja", "日本語", cur_tl == "日本語", pal, Msg.SetTargetLangPreset("日本語"))
+            luma_btn_pill(mut v, "tl-ko", "한국어", cur_tl == "한국어", pal, Msg.SetTargetLangPreset("한국어"))
+            luma_btn_pill(mut v, "tl-de", "Deutsch", cur_tl == "Deutsch", pal, Msg.SetTargetLangPreset("Deutsch"))
+            luma_btn_pill(mut v, "tl-fr", "Français", cur_tl == "Français", pal, Msg.SetTargetLangPreset("Français"))
+            luma_btn_pill(mut v, "tl-es", "Español", cur_tl == "Español", pal, Msg.SetTargetLangPreset("Español"))
+        }
+        let q_cols: [ui.GridTrack; 3] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]
+        v.grid("tr-params-grid", ui.Box { w: .Fill, gap: 10.0 }, q_cols) { mut v =>
+            luma_field(mut v, "f-temp", tr(loc, "温度 Temperature (0.0-1.0)", "Temperature (0.0-1.0)"), state.temperature_field, pal) { move ch => Msg.EditTemperature(ch) }
+            luma_field(mut v, "f-shard", tr(loc, "分片条数 (1-200)", "Shard Size (1-200)"), state.shard_size_field, pal) { move ch => Msg.EditShardSize(ch) }
+            luma_field(mut v, "f-retries", tr(loc, "最大重试次数 (1-10)", "Max Retries (1-10)"), state.max_retries_field, pal) { move ch => Msg.EditMaxRetries(ch) }
+        }
+        luma_field(mut v, "f-prompt", tr(loc, "自定义翻译提示词 / 术语表（可选）", "Custom Translation Prompt / Glossary (Optional)"), state.custom_prompt_field, pal) { move ch => Msg.EditCustomPrompt(ch) }
+        v.text("cfg-path-hint", "${tr(loc, "配置文件路径", "Config Path")}: ${state.settings_path}", muted_st)
+    }
+}
+
+fn draw_models_tab(state: AppState, mut v: ui.View<Msg>, pal: LumaPalette, loc: str) {
+    let text_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font { size_pt: 13.0 } })
+    let muted_st = v.style(ui.Style { color: .Some(pal.muted), font: ui.Font { size_pt: 12.0 } })
+
+    // Card 1: Built-in Updater
+    luma_card_titled(
+        mut v,
+        "update-card",
+        tr(loc, "应用更新（v$APP_VERSION）", "App Updates (v$APP_VERSION)"),
+        tr(loc, "从 GitHub Releases 读取 update.json，并在下载后自动校验 SHA-256", "Fetches update.json from GitHub Releases and verifies SHA-256"),
+        pal,
+    ) { mut v =>
+        v.text("update-status", state.update_status, text_st)
+        if !state.update_notes.trim().is_empty() {
+            v.text("update-notes", state.update_notes, muted_st)
+        }
+        v.row("update-actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            luma_btn_primary(mut v, "btn-check-update", tr(loc, "检查新版本", "Check for Updates"), pal, Msg.CheckForUpdate)
+            if state.update_asset is .Some(_) {
+                luma_btn_secondary(mut v, "btn-dl-update", tr(loc, "下载并校验安装包", "Download & Verify"), pal, Msg.DownloadLatestUpdate)
+            }
+            luma_btn_pill(mut v, "btn-open-release", tr(loc, "打开 Releases 页面", "Open Releases"), false, pal, Msg.OpenUpdatePage)
+        }
+    }
+
+    // Card 2: Telegram TinyASR Model Packs
+    let ta_packs = tinyasr_model_packs()
+    luma_card_titled(
+        mut v,
+        "tinyasr-packs-card",
+        tr(loc, "Telegram TinyASR 离线模型包（官方直链 + SHA-256 校验）", "Telegram TinyASR Offline Model Packs (SHA-256 Verified)"),
+        tr(loc, "基于 dkaraush/tinyasr 纯 Rust 零依赖推理（约 12-40 MB，含 Silero VAD 与标点）", "Pure Rust zero-dependency inference via dkaraush/tinyasr (~12-40 MB)"),
+        pal,
+    ) { mut v =>
+        v.text("ta-env-line", state.tinyasr_bin_status, muted_st)
         for i in 0..ta_packs.len() {
             let pk = ta_packs[i]
             v.row("ta-pack-$i", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
                 v.col("ta-pack-info-$i", ui.Box { gap: 2.0 }) { mut v =>
-                    v.text("ta-pack-name-$i", "${pk.id} [${pk.languages}]", title_style)
-                    v.text("ta-pack-desc-$i", pk.description, muted_style)
+                    let mib = (pk.gzip_bytes + 524288) / 1048576
+                    v.text("ta-pack-name-$i", "${pk.id} · ${pk.languages} (~${mib} MiB)", text_st)
+                    v.text("ta-pack-desc-$i", pk.description, muted_st)
                 }
-                ui.kit.button(mut v, "ta-pack-dl-$i", "下载并校验", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.DownloadTinyAsrPack(pk.id.clone()))
+                luma_btn_secondary(mut v, "ta-pack-dl-$i", tr(loc, "下载并校验", "Download"), pal, Msg.DownloadTinyAsrPack(pk.id.clone()))
             }
         }
     }
 
+    // Card 3: Whisper + Silero VAD Presets
     let presets = whisper_model_presets()
-    ui.kit.card_titled(mut v, "presets-card", "Whisper 离线模型与 Silero VAD 预设", "固定版本直链，通过系统 curl 下载并自动绑定到当前配置", .Default, .Dark) { mut v =>
+    luma_card_titled(
+        mut v,
+        "presets-card",
+        tr(loc, "Whisper 离线模型与 Silero VAD 预设", "Whisper Offline Models & Silero VAD"),
+        tr(loc, "通过系统 curl 下载并自动绑定到当前配置", "Downloads via system curl and binds automatically"),
+        pal,
+    ) { mut v =>
         for i in 0..presets.len() {
             let p = presets[i]
             v.row("preset-$i", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
                 v.col("preset-info-$i", ui.Box { gap: 2.0 }) { mut v =>
-                    v.text("preset-name-$i", "${p.id} (${p.file_name} · ${p.size_mib} MiB)", title_style)
-                    v.text("preset-desc-$i", p.description, muted_style)
+                    v.text("preset-name-$i", "${p.id} (${p.file_name} · ${p.size_mib} MiB)", text_st)
+                    v.text("preset-desc-$i", p.description, muted_st)
                 }
-                ui.kit.button(mut v, "preset-dl-$i", "下载并绑定", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.DownloadModelPreset(p.id.clone()))
+                luma_btn_secondary(mut v, "preset-dl-$i", tr(loc, "下载并绑定", "Download"), pal, Msg.DownloadModelPreset(p.id.clone()))
             }
+        }
+    }
+
+    // Card 4: Windows x64 whisper.cpp release resolver
+    luma_card_titled(
+        mut v,
+        "win-whisper-card",
+        tr(loc, "Windows x64 whisper.cpp 发行版解析", "Windows x64 whisper.cpp Release Resolver"),
+        tr(loc, "自动筛选近期带 Windows x64 附件的 whisper.cpp 发行版", "Resolves latest whisper.cpp release with Windows x64 binary"),
+        pal,
+    ) { mut v =>
+        v.row("win-opts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            luma_checkbox(mut v, "btn-cuda-toggle", tr(loc, "优先 CUDA 加速版", "Prefer CUDA"), state.prefer_cuda_release, pal, Msg.TogglePreferCuda)
+            luma_btn_secondary(mut v, "btn-resolve-win", tr(loc, "解析近期发布", "Resolve Release"), pal, Msg.ResolveWindowsWhisper)
+        }
+        if !state.windows_x64_resolved.is_empty() {
+            v.text("win-resolved", state.windows_x64_resolved, muted_st)
         }
     }
 }
 
-fn draw_logs_tab(state: AppState, mut v: ui.View<Msg>, muted_style: ui.StyleId) {
-    ui.kit.card_titled(mut v, "logs-card", "实时运行日志 (${state.logs.len()})", "记录 ffmpeg、whisper-cli、curl 翻译与断点续翻状态", .Default, .Dark) { mut v =>
-        ui.kit.button(mut v, "btn-clear-logs", "清空日志", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.ClearLogs)
+fn draw_logs_tab(state: AppState, mut v: ui.View<Msg>, pal: LumaPalette, loc: str) {
+    let muted_st = v.style(ui.Style { color: .Some(pal.muted), font: ui.Font { size_pt: 12.0 } })
+    luma_card_titled(
+        mut v,
+        "logs-card",
+        "${tr(loc, "实时运行日志", "Runtime Logs")} (${state.logs.len()})",
+        tr(loc, "记录 ffmpeg、whisper-cli、tinyasr-cli、翻译与断点续翻状态", "Records ffmpeg, whisper-cli, tinyasr-cli, translation and checkpoint logs"),
+        pal,
+    ) { mut v =>
+        luma_btn_pill(mut v, "btn-clear-logs", tr(loc, "清空日志", "Clear Logs"), false, pal, Msg.ClearLogs)
         for i in 0..state.logs.len() {
-            v.text("log-$i", state.logs[i], muted_style)
+            v.text("log-$i", state.logs[i], muted_st)
         }
     }
 }

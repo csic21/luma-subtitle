@@ -13,6 +13,13 @@
 - Desktop UI: engine selector between Whisper.cpp and TinyASR (Telegram) in Engine & API Settings, plus a Models & Tools card that shows tinyasr-cli status and one-click download + SHA-256 verification of pinned TelegramMessenger/TinyASR packs (en-es-it-pt, zh, ja, ko, fr-de, yue, plus shared Silero VAD).
 - CLI: transcribe / run / pipeline accept --engine whisper|tinyasr and --language <lang>; luma_subtitle models download-tinyasr <pack|lang> [dir] downloads and verifies a pack. Existing settings JSON without TinyASR fields still loads with whisper as the default engine.
 
+### Restored original Tauri app logo, workbench UI and features
+- Restored the original Luma Subtitle app logo from the pre-Blood Tauri releases (v1.2.9): `packaging/AppIcon.icns` for the macOS `.app` bundle, `packaging/icons/icon.ico` shipped in the Windows `.zip`, and the same logo mark drawn natively in the sidebar brand area.
+- Restored the original "sidebar + workbench" layout with the light workbench theme (`#f5f6f7` / `#ffffff` background, warm gold accent `#edb95e`) and the dark Luma theme, switchable at runtime, plus live `简体中文` / `English` UI language switching (`src/theme.blood`).
+- Task queue: four status summary cards, separate create actions for video / audio / SRT import, custom output directory with reset, concurrency (1-4) and auto-next toggles, multi-select batch transcribe / translate / export / delete, and open containing folder.
+- Subtitle workbench: four-step flow bar, side-by-side original + translated subtitle editing, previous / next / add / delete cue, keyword search and "untranslated only" filter.
+- Settings & translation: Whisper source language and target language quick presets, `Temperature`, `Max Retries`, and custom translation prompt (`custom_prompt`), while keeping Telegram TinyASR and the built-in updater.
+
 ## 2.0.1 — 2026-12-30
 
 ### macOS .app + .dmg packaging
