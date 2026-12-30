@@ -56,4 +56,4 @@ blood build
 
 - **macOS (Apple Silicon) & Linux**: Supported by Blood `v0.0.27` prebuilt toolchains.
 - **Windows x86_64**: Blood `v0.0.27` ships an experimental Windows x86_64 toolchain; GUI windowing, native file dialogs, and `curl.exe` behavior should be verified on a Windows host before cutting a Windows release.
-- See `docs/BLOOD_CI.md` for a recommended GitHub Actions workflow for Blood builds and tests.
+- Multi-platform Blood CI/CD workflows live in `.github/workflows/ci.yml` and `.github/workflows/release.yml` (producing platform archives, `SHA256SUMS.txt`, and `update.json`).

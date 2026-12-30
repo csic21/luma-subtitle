@@ -56,4 +56,4 @@ blood build
 
 - **Linux / macOS (Apple Silicon)**：Blood `v0.0.27` 提供官方预编译工具链。
 - **Windows x86_64**：Blood `v0.0.27` 的 Windows 预编译包仍标注为实验状态，正式发布 Windows 安装包前建议在 Windows 真机上实测窗口渲染、文件选择对话框与 `curl.exe` 行为。
-- 推荐的 Blood GitHub Actions CI 工作流模板见 `docs/BLOOD_CI.md`。
+- 多平台 Blood CI/CD 工作流位于 `.github/workflows/ci.yml` 与 `.github/workflows/release.yml`（自动打包并生成 `SHA256SUMS.txt` 与 `update.json`）。

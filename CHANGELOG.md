@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.0 — 2026-12-30
+
+### Full Blood v0.0.27 Native Rewrite (Zero Tauri / Zero WebView)
+- Replaced the entire Tauri + React + Node.js desktop stack with a single native Blood v0.0.27 executable (`pkg/ui` + `pkg/desktop`, ~1.9 MB).
+- Unified native desktop GUI (5 tabs: Task Queue, Subtitle Editor, Engine & API Settings, Models & Tools, Runtime Logs) and full CLI (`convert`, `transcribe`, `translate`, `run`, `models`, `settings`, `update`).
+- Preserved full subtitle pipeline: SRT / VTT / Whisper JSON parsing, SRT / VTT / ASS bilingual export, `ffmpeg` 16kHz audio extraction, `whisper-cli` + Silero VAD transcription, pinned Hugging Face model presets, Windows x64 `whisper.cpp` nightly selector, and OpenAI-compatible sharded translation with `translation-checkpoint.json` resume.
+- Routed all HTTPS translation API calls, model downloads, and update checks through system `curl` (audited OS TLS).
+
+### Built-in Lightweight Updater & Multi-Platform Blood CI/CD
+- Added `src/update.blood` with semver comparison, `update.json` manifest parsing, SHA-256 verification (`std.crypto.sha256`), GUI update checker in the Models & Tools tab, and CLI commands (`luma_subtitle update check` / `update download <platform> <dest>`).
+- Replaced legacy Tauri/ASR GitHub Actions workflows with native Blood v0.0.27 CI (`ci.yml`) and tag-driven multi-platform Release (`release.yml`) generating platform archives, `SHA256SUMS.txt`, and `update.json`.
+
 ## 1.2.9 — 2026-12-13
 
 ### Transcription reliability

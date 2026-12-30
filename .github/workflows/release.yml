@@ -1,282 +1,213 @@
-name: Release
+name: Blood Release
 
 on:
   push:
-    branches: [main]
-    paths: ['.github/release-request.json']
-    tags: ['v*']
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
-      tag_name:
-        description: Existing version tag to build and publish after both platforms pass
+      tag:
+        description: "Release tag (e.g. v2.0.0)"
         required: true
-        type: string
-      release_name:
-        description: Release title to use when creating a release manually
-        required: false
-        type: string
-      prerelease:
-        description: Mark the manually created release as a prerelease
-        required: false
-        default: false
-        type: boolean
+        default: "v2.0.0"
 
 permissions:
-  contents: read
+  contents: write
 
-# Serialize tag, request and manual entry points, including reruns of a draft.
-concurrency:
-  group: luma-release-pipeline
-  cancel-in-progress: false
+env:
+  BLOOD_VERSION: "0.0.27"
 
 jobs:
-  prepare:
-    name: Validate pinned source and prepare draft
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    outputs:
-      source_sha: ${{ steps.prepare.outputs.source_sha }}
-      tag: ${{ steps.prepare.outputs.tag }}
-      version: ${{ steps.prepare.outputs.version }}
-      release_id: ${{ steps.prepare.outputs.release_id }}
-      prerelease: ${{ steps.prepare.outputs.prerelease }}
+  build:
+    name: Build ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            platform: macos-arm64
+            blood_asset: blood-0.0.27-macos-arm64.tar.gz
+            bin: luma_subtitle
+            archive_ext: tar.gz
+          - os: ubuntu-latest
+            platform: linux-x86_64
+            blood_asset: blood-0.0.27-linux-x86_64.tar.gz
+            bin: luma_subtitle
+            archive_ext: tar.gz
+          - os: windows-latest
+            platform: windows-x86_64
+            blood_asset: blood-0.0.27-windows-x86_64.zip
+            bin: luma_subtitle.exe
+            archive_ext: zip
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-      - name: Release guard regression tests
-        run: node --test scripts/prepare-release.test.cjs scripts/publish-release.test.cjs scripts/recover-release.node-test.cjs
-      - name: Validate request or existing tag and create draft
-        id: prepare
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const { prepareRelease } = require('./scripts/prepare-release.cjs');
-            await prepareRelease({ github, context, core });
 
-  # The native IPC gate builds its fixture binary into an isolated target
-  # directory and shares no build artifacts with packaging, so it runs as a
-  # parallel job instead of serializing the build job. Publish still
-  # requires both the gate and the packaged builds to pass.
-  gate:
-    name: Native IPC gate (${{ matrix.label }})
-    needs: prepare
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: macOS Apple Silicon
-            platform: macos-latest
-            rust-target: aarch64-apple-darwin
-          - label: Windows x64
-            platform: windows-latest
-            rust-target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.platform }}
-    steps:
-      - name: Checkout exact validated source
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.source_sha }}
-          persist-credentials: false
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.rust-target }}
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-          shared-key: ${{ matrix.rust-target }}
-      - name: Native regression controller tests
-        run: python -B -m unittest discover -s scripts/native-install-regression -p 'test_*.py' -v
-      - name: Gate pinned Windows source on native release IPC and candidate buffer A/B
-        if: runner.os == 'Windows'
-        run: python scripts/native-install-regression/run.py --ab
-      - name: Gate pinned macOS source on native release IPC
-        if: runner.os == 'macOS'
-        run: python scripts/native-install-regression/run.py
-      - name: Upload native installation gate evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: native-install-regression-release-${{ matrix.rust-target }}
-          path: native-install-regression-results/
-          if-no-files-found: warn
-
-  # Platform test suites run in parallel with packaging and the IPC gate.
-  # Publish requires this job, so nothing ships without them; only the
-  # wall-clock ordering changes.
-  test:
-    name: Test (${{ matrix.label }})
-    needs: prepare
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: macOS Apple Silicon
-            platform: macos-latest
-            rust-target: aarch64-apple-darwin
-          - label: Windows x64
-            platform: windows-latest
-            rust-target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.platform }}
-    steps:
-      - name: Checkout exact validated source
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.source_sha }}
-          persist-credentials: false
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 9.9.0
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: pnpm
-      - name: Setup Python for optional adapter/lifecycle tests
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.rust-target }}
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-          shared-key: ${{ matrix.rust-target }}
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-      - name: Optional ASR adapter tests (no ML packages or models)
-        run: python -m unittest discover -s scripts -p test_asr_worker.py
-      - name: Managed ASR packaging and publication guard tests
+      - name: Resolve release tag
+        id: meta
         shell: bash
         run: |
-          python -B -m unittest discover -s scripts/asr-components -p 'test_*.py' -v
-          node --test scripts/asr-components/publish.node-test.cjs
-      - name: Native regression controller tests
-        run: python -B -m unittest discover -s scripts/native-install-regression -p 'test_*.py' -v
-      - name: Frontend regression tests
-        run: pnpm test
-      - name: Rust regression tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
-      - name: Native IPC fixture controller tests
-        run: python -B -m unittest discover -s scripts/native-install-regression -p 'test_*.py' -v
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-  build:
-    name: Build ${{ matrix.label }}
-    needs: prepare
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: macOS Apple Silicon
-            platform: macos-latest
-            rust-target: aarch64-apple-darwin
-            tauri-args: --target aarch64-apple-darwin --bundles app,dmg
-          - label: Windows x64
-            platform: windows-latest
-            rust-target: x86_64-pc-windows-msvc
-            tauri-args: --target x86_64-pc-windows-msvc --bundles nsis,msi
-    runs-on: ${{ matrix.platform }}
-    steps:
-      - name: Checkout exact validated source
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.source_sha }}
-          persist-credentials: false
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 9.9.0
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: pnpm
-      - name: Setup Python for optional adapter/lifecycle tests
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.rust-target }}
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-          shared-key: ${{ matrix.rust-target }}
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-      - name: Build and upload to the private draft
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          MACOSX_DEPLOYMENT_TARGET: '11.0'
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          releaseId: ${{ needs.prepare.outputs.release_id }}
-          tagName: ${{ needs.prepare.outputs.tag }}
-          releaseCommitish: ${{ needs.prepare.outputs.source_sha }}
-          releaseDraft: true
-          prerelease: ${{ needs.prepare.outputs.prerelease }}
-          args: ${{ matrix.tauri-args }}
-          assetNamePattern: Luma-Subtitle_[version]_[platform]_[arch][setup][ext]
-          # Only publish writes the complete, signature-verified updater manifest.
-          includeUpdaterJson: false
-      - name: Verify packaged Windows source build excludes fixture code
-        if: runner.os == 'Windows'
-        run: python scripts/native-install-regression/run.py --verify-production src-tauri/target/x86_64-pc-windows-msvc/release/luma-subtitle.exe
-      - name: Verify packaged macOS source build excludes fixture code
-        if: runner.os == 'macOS'
-        run: python scripts/native-install-regression/run.py --verify-production src-tauri/target/aarch64-apple-darwin/release/luma-subtitle
-  publish:
-    name: Verify all assets and publish once
-    needs: [prepare, build, gate, test]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout exact validated source
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.source_sha }}
-          persist-credentials: false
-      - name: Install official minisign verifier
+      - name: Install Linux Clang toolchain
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --yes minisign
-      - name: Verify downloads and signatures, create manifest, then publish
-        id: publish
-        uses: actions/github-script@v7
-        env:
-          RELEASE_SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+          sudo apt-get install -y clang lld
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${{ matrix.blood_asset }}" -o "/tmp/${{ matrix.blood_asset }}"
+          tar -xzf "/tmp/${{ matrix.blood_asset }}" -C "$HOME/.local/blood"
+          BLOOD_BIN="$(find "$HOME/.local/blood" -maxdepth 2 -type f -name blood | head -n 1)"
+          test -n "$BLOOD_BIN"
+          chmod +x "$BLOOD_BIN"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dest = Join-Path $env:RUNNER_TEMP "blood"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          $zip = Join-Path $env:RUNNER_TEMP "${{ matrix.blood_asset }}"
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$($env:BLOOD_VERSION)/${{ matrix.blood_asset }}" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $bin = Get-ChildItem -Path $dest -Recurse -Filter "blood.exe" | Select-Object -First 1
+          if (-not $bin) { throw "blood.exe not found after extracting $zip" }
+          Add-Content -Path $env:GITHUB_PATH -Value $bin.Directory.FullName
+
+      - name: Check, Test & Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood --version
+          blood check
+          blood test
+          blood build
+          "./${{ matrix.bin }}" version
+
+      - name: Package Unix archive
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist stage
+          cp "${{ matrix.bin }}" README.md README.zh-CN.md CHANGELOG.md stage/
+          chmod +x "stage/${{ matrix.bin }}"
+          ARCHIVE="luma-subtitle-${{ steps.meta.outputs.tag }}-${{ matrix.platform }}.tar.gz"
+          tar -czf "dist/$ARCHIVE" -C stage .
+          ls -lh "dist/$ARCHIVE"
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
+          Copy-Item "${{ matrix.bin }}", "README.md", "README.zh-CN.md", "CHANGELOG.md" -Destination stage/
+          $archive = "luma-subtitle-${{ steps.meta.outputs.tag }}-${{ matrix.platform }}.zip"
+          Compress-Archive -Path "stage/*" -DestinationPath "dist/$archive" -Force
+          Get-Item "dist/$archive"
+
+      - name: Upload platform artifact
+        uses: actions/upload-artifact@v4
         with:
-          script: |
-            const { publishRelease } = require('./scripts/publish-release.cjs');
-            const config = require('./src-tauri/tauri.conf.json');
-            await publishRelease({ github, context, core, config,
-              sourceSha: process.env.RELEASE_SOURCE_SHA,
-              tag: process.env.RELEASE_TAG,
-              releaseId: process.env.RELEASE_ID });
+          name: release-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release & update.json
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and update.json
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum luma-subtitle-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          python3 - <<'PY'
+          import hashlib, json, os, glob
+          tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+          repo = os.environ["REPO"]
+          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+          assets = {}
+          for platform, ext in [
+              ("macos-arm64", "tar.gz"),
+              ("linux-x86_64", "tar.gz"),
+              ("windows-x86_64", "zip"),
+          ]:
+              name = f"luma-subtitle-{tag}-{platform}.{ext}"
+              if os.path.exists(name):
+                  h = hashlib.sha256(open(name, "rb").read()).hexdigest()
+                  assets[platform] = {
+                      "name": name,
+                      "url": f"{base_url}/{name}",
+                      "sha256": h,
+                  }
+          manifest = {
+              "version": version,
+              "tag": tag,
+              "notes": f"Luma Subtitle {tag} (Blood Native Desktop + CLI, zero Tauri / zero WebView)",
+              "assets": assets,
+          }
+          with open("update.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          print(open("update.json", "r", encoding="utf-8").read())
+          PY
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --draft=false --title "Luma Subtitle $TAG (Blood Native Edition)"
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Luma Subtitle $TAG (Blood Native Edition)" \
+              --notes "Native Blood v0.0.27 desktop + CLI release (zero Tauri / zero WebView). Includes built-in update.json checker with SHA-256 verification. See CHANGELOG.md for full details."
+          fi

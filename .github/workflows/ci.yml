@@ -1,94 +1,92 @@
-name: Checks
+name: Blood CI
 
 on:
-  pull_request:
   push:
     branches: [main]
-  workflow_dispatch:
+  pull_request:
 
 permissions:
   contents: read
 
-concurrency:
-  group: checks-${{ github.ref }}
-  cancel-in-progress: true
+env:
+  BLOOD_VERSION: "0.0.27"
 
 jobs:
-  test:
-    name: Test ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+  check-test-build:
+    name: ${{ matrix.platform }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         include:
+          - os: ubuntu-latest
+            platform: linux-x86_64
+            asset: blood-0.0.27-linux-x86_64.tar.gz
+            bin: ./luma_subtitle
+          - os: macos-15
+            platform: macos-arm64
+            asset: blood-0.0.27-macos-arm64.tar.gz
+            bin: ./luma_subtitle
           - os: windows-latest
-            rust-target: x86_64-pc-windows-msvc
-          - os: macos-latest
-            rust-target: aarch64-apple-darwin
+            platform: windows-x86_64
+            asset: blood-0.0.27-windows-x86_64.zip
+            bin: ./luma_subtitle.exe
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 9.9.0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: pnpm
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-          shared-key: ${{ matrix.rust-target }}
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-      - name: Native regression controller tests
-        run: python -B -m unittest discover -s scripts/native-install-regression -p 'test_*.py' -v
-      - name: Release guard regression tests
-        run: node --test scripts/prepare-release.test.cjs scripts/publish-release.test.cjs scripts/recover-release.node-test.cjs
-      - name: Optional ASR adapter tests (no ML packages or models)
-        run: python -m unittest discover -s scripts -p test_asr_worker.py
-      - name: Managed ASR packaging and publication guard tests
+
+      - name: Install Linux Clang toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
-          python -B -m unittest discover -s scripts/asr-components -p 'test_*.py' -v
-          node --test scripts/asr-components/publish.node-test.cjs
-          python -B -c "import sys, unittest; suite = unittest.defaultTestLoader.discover('scripts/asr-components/qwen-inference', pattern='test_*.py'); assert suite.countTestCases() > 0, 'No Qwen proof tests discovered'; sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())"
-          node --test scripts/asr-components/qwen-inference/validate_request.node-test.cjs
-      - name: Frontend regression tests
-        run: pnpm test
-      - name: Typecheck and build
-        run: pnpm build
-      - name: Rust regression tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
-      - name: Native IPC fixture controller tests
-        run: python -B -m unittest discover -s scripts/native-install-regression -p 'test_*.py' -v
-      - name: Native release installation IPC regressions and candidate buffer A/B (Windows)
+          set -euo pipefail
+          mkdir -p "$HOME/.local/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${{ matrix.asset }}" -o "/tmp/${{ matrix.asset }}"
+          tar -xzf "/tmp/${{ matrix.asset }}" -C "$HOME/.local/blood"
+          BLOOD_BIN="$(find "$HOME/.local/blood" -maxdepth 2 -type f -name blood | head -n 1)"
+          test -n "$BLOOD_BIN"
+          chmod +x "$BLOOD_BIN"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (Windows)
         if: runner.os == 'Windows'
-        run: python scripts/native-install-regression/run.py --ab
-      - name: Native release installation IPC regressions (macOS)
-        if: runner.os == 'macOS'
-        run: python scripts/native-install-regression/run.py
-      - name: Pinned OpenCode adversarial isolation proof (loopback dummy model only)
-        run: python scripts/test_opencode_isolation.py
-      - name: Native application build without distributable packaging
-        run: pnpm tauri build --no-bundle
-      - name: Verify normal application excludes fixture code (Windows)
-        if: runner.os == 'Windows'
-        run: python scripts/native-install-regression/run.py --verify-production src-tauri/target/release/luma-subtitle.exe
-      - name: Verify normal application excludes fixture code (macOS)
-        if: runner.os == 'macOS'
-        run: python scripts/native-install-regression/run.py --verify-production src-tauri/target/release/luma-subtitle
-      - name: Upload native installation IPC evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: native-install-regression-${{ matrix.os }}
-          path: native-install-regression-results/
-          if-no-files-found: warn
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dest = Join-Path $env:RUNNER_TEMP "blood"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          $zip = Join-Path $env:RUNNER_TEMP "${{ matrix.asset }}"
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$($env:BLOOD_VERSION)/${{ matrix.asset }}" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $bin = Get-ChildItem -Path $dest -Recurse -Filter "blood.exe" | Select-Object -First 1
+          if (-not $bin) { throw "blood.exe not found after extracting $zip" }
+          Add-Content -Path $env:GITHUB_PATH -Value $bin.Directory.FullName
+
+      - name: Verify Blood toolchain
+        shell: bash
+        run: blood --version
+
+      - name: Check, Test & Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood check
+          blood test
+          blood build
+
+      - name: CLI smoke test (version + convert)
+        shell: bash
+        run: |
+          set -euo pipefail
+          "${{ matrix.bin }}" version
+          printf "1\n00:00:00,500 --> 00:00:02,000\nHello Blood CI\n\n" > smoke_in.srt
+          "${{ matrix.bin }}" convert smoke_in.srt smoke_out.vtt
+          "${{ matrix.bin }}" convert smoke_in.srt smoke_out.ass
+          grep -q "WEBVTT" smoke_out.vtt
+          grep -q "Hello Blood CI" smoke_out.ass
+          rm -f smoke_in.srt smoke_out.vtt smoke_out.ass
