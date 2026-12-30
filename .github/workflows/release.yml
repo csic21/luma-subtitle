@@ -24,7 +24,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: [self-hosted, macOS, ARM64]
             platform: macos-arm64
             blood_asset: blood-0.0.27-macos-arm64.tar.gz
             bin: luma_subtitle
@@ -64,15 +64,44 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang lld
 
+      - name: Prepare persistent macOS environment
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Runner: ${RUNNER_NAME:-unknown} ($(uname -m))"
+          rm -rf -- dmg-stage dist
+          rm -f -- smoke_in.srt smoke_out.vtt smoke_out.ass
+
+          CARGO_BIN="${CARGO_HOME:-$HOME/.cargo}/bin"
+          if [ -d "$CARGO_BIN" ]; then
+            echo "$CARGO_BIN" >> "$GITHUB_PATH"
+          fi
+
+          mkdir -p "${RUNNER_TEMP}/blood-cache" "${RUNNER_TEMP}/blood-pkg-cache" "${RUNNER_TEMP}/luma-config"
+          {
+            echo "BLOOD_CACHE_DIR=${RUNNER_TEMP}/blood-cache"
+            echo "BLOOD_PKG_CACHE=${RUNNER_TEMP}/blood-pkg-cache"
+            echo "LUMA_SUBTITLE_CONFIG_DIR=${RUNNER_TEMP}/luma-config"
+          } >> "$GITHUB_ENV"
+
       - name: Install Blood v${{ env.BLOOD_VERSION }} (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/.local/blood"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${{ matrix.blood_asset }}" -o "/tmp/${{ matrix.blood_asset }}"
-          tar -xzf "/tmp/${{ matrix.blood_asset }}" -C "$HOME/.local/blood"
-          BLOOD_BIN="$(find "$HOME/.local/blood" -maxdepth 2 -type f -name blood | head -n 1)"
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            BLOOD_DIR="${RUNNER_TEMP:?}/blood"
+            BLOOD_ARCHIVE="${RUNNER_TEMP}/${{ matrix.blood_asset }}"
+            rm -rf "$BLOOD_DIR" "$BLOOD_ARCHIVE"
+          else
+            BLOOD_DIR="$HOME/.local/blood"
+            BLOOD_ARCHIVE="/tmp/${{ matrix.blood_asset }}"
+          fi
+          mkdir -p "$BLOOD_DIR"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${{ matrix.blood_asset }}" -o "$BLOOD_ARCHIVE"
+          tar -xzf "$BLOOD_ARCHIVE" -C "$BLOOD_DIR"
+          BLOOD_BIN="$(find "$BLOOD_DIR" -maxdepth 2 -type f -name blood | head -n 1)"
           test -n "$BLOOD_BIN"
           chmod +x "$BLOOD_BIN"
           echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
@@ -119,6 +148,21 @@ jobs:
 
       - name: Set up Rust toolchain (for tinyasr-cli)
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify macOS Rust toolchain
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for CARGO_BIN in "${CARGO_HOME:-$HOME/.cargo}/bin" "$HOME/.cargo/bin"; do
+            if [ -d "$CARGO_BIN" ] && [ -x "$CARGO_BIN/cargo" ]; then
+              echo "$CARGO_BIN" >> "$GITHUB_PATH"
+              export PATH="$CARGO_BIN:$PATH"
+              break
+            fi
+          done
+          cargo --version
+          rustc --version
 
       - name: Test & Build tinyasr-cli (zero-dependency Rust wrapper)
         shell: bash
@@ -207,7 +251,49 @@ jobs:
           DMG="dist/luma-subtitle-${TAG}-macos-arm64.dmg"
           hdiutil create -volname "Luma Subtitle" -srcfolder dmg-stage -ov -format UDZO "$DMG"
           hdiutil verify "$DMG"
-          MNT="$(mktemp -d)"
+          mkdir -p "${RUNNER_TEMP}/dmg-mnt"
+          MNT="$(mktemp -d "${RUNNER_TEMP}/dmg-mnt/verify.${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.XXXXXX")"
+          MNT="$(cd "$MNT" && pwd -P)"
+          MNT_DEV="$(/usr/bin/stat -f %d "$MNT")"
+
+          dmg_is_mounted() {
+            [ -d "$MNT" ] && [ "$(/usr/bin/stat -f %d "$MNT")" != "$MNT_DEV" ]
+          }
+
+          cleanup_dmg() {
+            local rc=$?
+            trap - EXIT INT TERM
+            set +e
+            if dmg_is_mounted; then
+              local detached=0
+              local attempt
+              for attempt in 1 2 3; do
+                if hdiutil detach "$MNT"; then
+                  detached=1
+                  break
+                fi
+                sleep 1
+              done
+              if [ "$detached" -eq 0 ]; then
+                if hdiutil detach -force "$MNT"; then
+                  detached=1
+                fi
+              fi
+              if [ "$detached" -eq 0 ] || dmg_is_mounted; then
+                echo "Failed to detach $MNT" >&2
+                if [ "$rc" -eq 0 ]; then rc=1; fi
+              fi
+            fi
+            if ! dmg_is_mounted; then
+              rmdir "$MNT" 2>/dev/null || true
+            fi
+            rm -f -- "$GITHUB_WORKSPACE/smoke_in.srt" "$GITHUB_WORKSPACE/smoke_out.vtt"
+            exit "$rc"
+          }
+          trap cleanup_dmg EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+
           hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG"
           ls -la "$MNT" "$MNT/$APP/Contents" "$MNT/$APP/Contents/MacOS"
           test -L "$MNT/Applications"
@@ -219,7 +305,7 @@ jobs:
           printf '1\n00:00:00,500 --> 00:00:02,000\nHello DMG\n\n' > smoke_in.srt
           "$MNT/$APP/Contents/MacOS/luma_subtitle" convert smoke_in.srt smoke_out.vtt
           grep -q "WEBVTT" smoke_out.vtt
-          hdiutil detach "$MNT"
+          # The EXIT trap detaches the DMG and removes the mount point.
           if ls dist/*macos*.tar.gz >/dev/null 2>&1; then echo "unexpected macOS tar.gz"; exit 1; fi
           ls -lh dist
 
@@ -240,6 +326,16 @@ jobs:
           name: release-${{ matrix.platform }}
           path: dist/*
           if-no-files-found: error
+
+      - name: Clean up macOS runner files
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf -- dmg-stage
+          rm -f -- smoke_in.srt smoke_out.vtt smoke_out.ass
+          rm -rf -- "${RUNNER_TEMP:?}/blood" "${RUNNER_TEMP:?}/blood-cache" "${RUNNER_TEMP:?}/blood-pkg-cache" "${RUNNER_TEMP:?}/luma-config"
+          rm -f -- "${RUNNER_TEMP:?}/blood-"*.tar.gz
 
   publish:
     name: Publish GitHub Release & update.json
