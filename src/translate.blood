@@ -59,7 +59,7 @@ pub layer CurlTransport: HttpTransport needs { std.sys.Process, std.sys.Fs } {
             stderr: .Capture
             timeout_ns: 185000000000
         }
-        let out = std.sys.Process.run_status(cmd) catch {
+        let out = run_status_hidden(cmd) catch {
             e => fail TranslateError { message: "启动 curl 请求翻译接口失败: $e" }
         }
         match out.status {

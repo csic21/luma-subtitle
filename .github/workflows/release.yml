@@ -40,7 +40,7 @@ jobs:
             platform: windows-x86_64
             blood_asset: blood-0.0.27-windows-x86_64.zip
             bin: luma_subtitle.exe
-            archive_ext: zip
+            archive_ext: setup.exe
             experimental: false
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.experimental }}
@@ -309,16 +309,96 @@ jobs:
           if ls dist/*macos*.tar.gz >/dev/null 2>&1; then echo "unexpected macOS tar.gz"; exit 1; fi
           ls -lh dist
 
-      - name: Package Windows archive
+      - name: Build Windows no-console helper (luma-nowindow.exe)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang -std=c11 -O2 -Wall packaging/win/luma_nowindow.c -o luma-nowindow.exe -lshell32 -Wl,/SUBSYSTEM:WINDOWS
+          python packaging/win/pe_subsystem.py luma-nowindow.exe 2 || python3 packaging/win/pe_subsystem.py luma-nowindow.exe 2
+
+      - name: Verify Windows GUI subsystem and CLI output
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=python; command -v python >/dev/null 2>&1 || PY=python3
+          "$PY" packaging/win/pe_subsystem.py luma_subtitle.exe 2
+          OUT="$(./luma_subtitle.exe version)"
+          echo "version output: $OUT"
+          echo "$OUT" | grep -q "luma_subtitle"
+          ./luma_subtitle.exe help | grep -q "用法"
+          # Run the console-hiding helper around a console program and check output + exit code forwarding.
+          HOUT="$(./luma-nowindow.exe -- ./luma_subtitle.exe version)"
+          echo "helper output: $HOUT"
+          test "$HOUT" = "$OUT"
+          if ./luma-nowindow.exe -- ./luma_subtitle.exe definitely-not-a-command >/dev/null 2>&1; then
+            echo "helper should forward non-zero exit code"; exit 1
+          fi
+          echo "helper forwarded non-zero exit code"
+
+      - name: Package Windows NSIS installer (setup.exe)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not (Test-Path -LiteralPath $makensis)) {
+            choco install nsis -y --no-progress | Out-Host
+          }
+          if (-not (Test-Path -LiteralPath $makensis)) { throw "makensis.exe not found at $makensis" }
+          & $makensis /VERSION | Out-Host
+          Remove-Item -Recurse -Force dist, stage -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
-          Copy-Item "${{ matrix.bin }}", "tools/tinyasr-cli/target/release/tinyasr-cli.exe", "packaging/icons/icon.ico", "README.md", "README.zh-CN.md", "CHANGELOG.md" -Destination stage/
-          $archive = "luma-subtitle-${{ steps.meta.outputs.tag }}-${{ matrix.platform }}.zip"
-          Compress-Archive -Path "stage/*" -DestinationPath "dist/$archive" -Force
-          Get-Item "dist/$archive"
+          Copy-Item "${{ matrix.bin }}", "tools/tinyasr-cli/target/release/tinyasr-cli.exe", "luma-nowindow.exe", "packaging/icons/icon.ico", "README.md", "README.zh-CN.md", "CHANGELOG.md" -Destination stage/
+          $tag = "${{ steps.meta.outputs.tag }}"
+          if (-not $tag) { $tag = "v" + (Select-String -Path package.blood -Pattern '^\s*version: "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value }
+          $version = $tag.TrimStart('v')
+          $setup = "luma-subtitle-$tag-windows-x86_64-setup.exe"
+          $root = (Get-Location).Path
+          & $makensis /V2 "/DVERSION=$version" "/DSTAGE=$root\stage" "/DOUTFILE=$root\dist\$setup" "/DICON=$root\packaging\icons\icon.ico" packaging\win\installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed with $LASTEXITCODE" }
+          Get-Item "dist/$setup" | Format-List Name, Length
+
+      - name: Smoke test Windows installer (silent install, shortcuts, uninstall)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setup = Get-ChildItem dist/*-windows-x86_64-setup.exe | Select-Object -First 1
+          $dir = Join-Path $env:RUNNER_TEMP "luma-install-test"
+          if (Test-Path -LiteralPath $dir) { Remove-Item -Recurse -Force -LiteralPath $dir }
+          # NSIS requires /D= to be the last argument and unquoted.
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList "/S", "/D=$dir" -Wait -PassThru
+          Write-Host "installer exit code: $($p.ExitCode)"
+          for ($i = 0; $i -lt 60 -and -not (Test-Path -LiteralPath (Join-Path $dir "Uninstall.exe")); $i++) { Start-Sleep -Milliseconds 500 }
+          Get-ChildItem -LiteralPath $dir | Format-Table Name, Length
+          foreach ($f in "luma_subtitle.exe", "tinyasr-cli.exe", "luma-nowindow.exe", "icon.ico", "Uninstall.exe") {
+            if (-not (Test-Path -LiteralPath (Join-Path $dir $f))) { throw "installed file missing: $f" }
+          }
+          $PY = if (Get-Command python -ErrorAction SilentlyContinue) { "python" } else { "python3" }
+          & $PY packaging/win/pe_subsystem.py (Join-Path $dir "luma_subtitle.exe") 2
+          if ($LASTEXITCODE -ne 0) { throw "installed luma_subtitle.exe is not a GUI subsystem binary" }
+          & $PY packaging/win/pe_subsystem.py (Join-Path $dir "luma-nowindow.exe") 2
+          $ver = & (Join-Path $dir "luma_subtitle.exe") version
+          Write-Host "installed version output: $ver"
+          if (-not "$ver".Contains("luma_subtitle")) { throw "installed luma_subtitle.exe version printed nothing" }
+          $lnk = Join-Path ([Environment]::GetFolderPath("Programs")) "Luma Subtitle\Luma Subtitle.lnk"
+          if (-not (Test-Path -LiteralPath $lnk)) { throw "Start Menu shortcut missing: $lnk" }
+          $sh = New-Object -ComObject WScript.Shell
+          $target = $sh.CreateShortcut($lnk).TargetPath
+          Write-Host "Start Menu shortcut -> $target"
+          if ($target -ne (Join-Path $dir "luma_subtitle.exe")) { throw "Start Menu shortcut points elsewhere" }
+          $unkey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\LumaSubtitle"
+          if (-not (Test-Path $unkey)) { throw "uninstall registry entry missing" }
+          Get-ItemProperty $unkey | Format-List DisplayName, DisplayVersion, InstallLocation, UninstallString
+          $u = Start-Process -FilePath (Join-Path $dir "Uninstall.exe") -ArgumentList "/S" -Wait -PassThru
+          Start-Sleep -Seconds 3
+          if (Test-Path -LiteralPath (Join-Path $dir "luma_subtitle.exe")) { throw "uninstall left luma_subtitle.exe" }
+          if (Test-Path -LiteralPath $lnk) { throw "uninstall left Start Menu shortcut" }
+          Write-Host "silent install + uninstall smoke test passed"
+          Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue
+          if (Get-ChildItem dist -Filter *.zip -ErrorAction SilentlyContinue) { throw "Windows zip must not be produced" }
 
       - name: Upload platform artifact
         uses: actions/upload-artifact@v4
@@ -376,7 +456,8 @@ jobs:
           test -f "luma-subtitle-${TAG}-macos-arm64.dmg"
           if ls luma-subtitle-*-macos-*.tar.gz >/dev/null 2>&1; then echo "macOS .tar.gz must not be published"; exit 1; fi
           test -f "luma-subtitle-${TAG}-linux-x86_64.tar.gz"
-          test -f "luma-subtitle-${TAG}-windows-x86_64.zip"
+          test -f "luma-subtitle-${TAG}-windows-x86_64-setup.exe"
+          if ls luma-subtitle-*-windows-*.zip >/dev/null 2>&1; then echo "Windows .zip must not be published"; exit 1; fi
           sha256sum luma-subtitle-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
           python3 - <<'PY'
@@ -389,7 +470,7 @@ jobs:
           for platform, ext in [
               ("macos-arm64", "dmg"),
               ("linux-x86_64", "tar.gz"),
-              ("windows-x86_64", "zip"),
+              ("windows-x86_64", "setup.exe"),
           ]:
               name = f"luma-subtitle-{tag}-{platform}.{ext}"
               if os.path.exists(name):

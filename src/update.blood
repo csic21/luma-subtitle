@@ -1,6 +1,6 @@
 namespace luma_subtitle
 
-pub const APP_VERSION: str = "2.1.1"
+pub const APP_VERSION: str = "2.1.2"
 pub const UPDATE_MANIFEST_URL: str = "https://github.com/csic21/luma-subtitle/releases/latest/download/update.json"
 pub const RELEASES_PAGE_URL: str = "https://github.com/csic21/luma-subtitle/releases"
 
@@ -59,7 +59,7 @@ pub layer CurlUpdateTransport: UpdateTransport needs { std.sys.Process, std.sys.
             stderr: .Capture
             timeout_ns: 35000000000
         }
-        let out = std.sys.Process.run_status(cmd) catch {
+        let out = run_status_hidden(cmd) catch {
             e => fail UpdateError { message: "启动 curl 检查更新失败: $e" }
         }
         match out.status {
@@ -82,7 +82,7 @@ pub layer CurlUpdateTransport: UpdateTransport needs { std.sys.Process, std.sys.
             stderr: .Capture
             timeout_ns: 0
         }
-        let out = std.sys.Process.run_status(cmd) catch {
+        let out = run_status_hidden(cmd) catch {
             e => fail UpdateError { message: "启动 curl 下载更新包失败: $e" }
         }
         match out.status {
@@ -705,41 +705,27 @@ pub fn download_install_and_relaunch(updates_dir: str) -> InstallOutcome needs {
         }
         return InstallOutcome {
             should_exit: false
-            message: "校验通过，但${plan.reason}，无法自动替换。已下载到 $saved，请手动解压覆盖"
+            message: if plan.kind == "windows" { "校验通过，但${plan.reason}，无法自动安装。已下载安装包到 $saved，请手动运行安装" } else { "校验通过，但${plan.reason}，无法自动替换。已下载到 $saved，请手动解压覆盖" }
             downloaded_path: saved.clone()
         }
     }
     let pid = std.sys.Process.pid()
-    let script_path = if plan.kind == "windows" {
-        "${update_temp_root()}\\luma-update-$pid.ps1"
-    } else {
-        "${update_temp_root()}/luma-update-$pid.sh"
-    }
-    let script = if plan.kind == "windows" {
-        windows_updater_script(pid, saved, plan, script_path)
-    } else if plan.kind == "linux" {
-        linux_updater_script(pid, saved, plan, script_path)
-    } else {
-        macos_updater_script(pid, saved, plan, script_path)
-    }
-    // PowerShell 5.1 reads BOM-less scripts as ANSI; write a UTF-8 BOM so paths are decoded correctly.
-    let bytes = if plan.kind == "windows" {
-        let b: Vec<u8> = [0xefu8, 0xbbu8, 0xbfu8]
-        let src = std.bytes.of_str(script)
-        for i in 0..src.len() {
-            b.push(src[i])
-        }
-        b
-    } else {
-        std.bytes.of_str(script)
-    }
-    std.sys.Fs.write_atomic(script_path, bytes.view_of()) catch {
-        e => return InstallOutcome { should_exit: false, message: "校验通过，但写入更新脚本失败: $e", downloaded_path: saved.clone() }
-    }
     let launched = if plan.kind == "windows" {
-        launch_detached("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", script_path.clone()])
+        launch_windows_setup_update(pid, saved, plan)
     } else {
-        launch_detached("/bin/sh", [script_path.clone()])
+        let script_path = "${update_temp_root()}/luma-update-$pid.sh"
+        let script = if plan.kind == "linux" {
+            linux_updater_script(pid, saved, plan, script_path)
+        } else {
+            macos_updater_script(pid, saved, plan, script_path)
+        }
+        let wrote = try {
+            std.sys.Fs.write_atomic(script_path, std.bytes.of_str(script).view_of())?
+            true
+        } catch {
+            _ => false
+        }
+        wrote && launch_detached("/bin/sh", [script_path.clone()])
     }
     if !launched {
         return InstallOutcome { should_exit: false, message: "校验通过，但无法启动更新安装程序。已下载到 $saved", downloaded_path: saved.clone() }
@@ -753,4 +739,26 @@ pub fn download_install_and_relaunch(updates_dir: str) -> InstallOutcome needs {
 
 pub fn default_updates_dir() -> str needs { std.sys.Env } {
     "${config_dir()}/updates"
+}
+
+/// Windows self-update without PowerShell: copy the GUI subsystem helper next to the
+/// downloaded, SHA-256 verified NSIS setup into TEMP and start it detached. The helper waits
+/// for this process to exit, runs `setup.exe /S /D=<install dir>` with CREATE_NO_WINDOW and
+/// relaunches the installed app. Returns false if the helper is unavailable.
+fn launch_windows_setup_update(pid: u32, setup: str, plan: InstallPlan) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !setup.lower().ends_with(".exe") {
+        return false
+    }
+    let .Some(dir) = self_exe_dir() else { return false }
+    let helper_src = "${strip_trailing_slashes(dir)}\\${WIN_NOWINDOW_HELPER}"
+    if !(std.sys.Fs.exists(helper_src) catch { _ => false }) {
+        return false
+    }
+    let tmp = update_temp_root()
+    let helper_copy = "$tmp\\luma-nowindow-update-$pid.exe"
+    let data = std.sys.Fs.read(helper_src) catch { _ => return false }
+    std.sys.Fs.write(helper_copy, data) catch { _ => return false }
+    let log = "$tmp\\luma-update-$pid.log"
+    let target = strip_trailing_slashes(plan.target)
+    launch_detached(helper_copy, ["--update", "$pid", setup.clone(), target, plan.relaunch.clone(), log])
 }

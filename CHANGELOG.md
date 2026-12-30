@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.1.2 — 2026-12-30
+
+### Windows: real installer and no console window
+- `luma_subtitle.exe` is now linked as a Windows GUI subsystem binary (`-Wl,/SUBSYSTEM:WINDOWS`, PE subsystem 2) and embeds the original Luma icon plus `ProductName` "Luma Subtitle" via the Blood package `windows` manifest. Double-clicking it or launching it from the Start Menu no longer opens a console / PowerShell-looking window behind the app.
+- CLI stays usable: when a subcommand such as `version`, `help` or `convert` runs and stdout/stderr are not already redirected, the program attaches to the parent console (`AttachConsole(ATTACH_PARENT_PROCESS)`) so output still appears in cmd.exe / PowerShell. GUI launches (no arguments or `--gui`) never attach or allocate a console.
+- Console child programs started by the GUI (curl, ffmpeg, whisper-cli, gzip, tinyasr-cli) now run through the bundled GUI subsystem helper `luma-nowindow.exe`, which starts them with `CREATE_NO_WINDOW`, forwards captured stdout/stderr and the exit code, so no console flashes during downloads, transcription or update checks.
+- Windows releases now ship a real NSIS installer `luma-subtitle-<tag>-windows-x86_64-setup.exe` (per-user install into `%LOCALAPPDATA%\Programs\Luma Subtitle`, no admin prompt) with the original icon, Start Menu and Desktop shortcuts named "Luma Subtitle", and an uninstall entry in Windows Settings. It supports silent install (`/S`, optional `/D=<dir>` as the last argument). The Windows `.zip` is no longer published.
+- Built-in updater on Windows downloads the setup exe, verifies its SHA-256, then uses `luma-nowindow.exe --update` (no PowerShell, no visible window) to wait for the app to exit, run the installer silently into the current install folder and relaunch the app.
+- **Windows upgrade note:** v2.1.1 and earlier expect a `.zip` and cannot install the new setup exe automatically. Install v2.1.2 on Windows once by running `luma-subtitle-v2.1.2-windows-x86_64-setup.exe`; later versions can then update in-app.
+- macOS continues to ship only the `.dmg`; Linux continues to ship the `.tar.gz`.
+
 ## 2.1.1 — 2026-12-30
 
 ### macOS title bar and UI polish

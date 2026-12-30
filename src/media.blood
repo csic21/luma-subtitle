@@ -237,7 +237,7 @@ pub fn download_file_via_curl(url: str, dest_path: str) needs { std.sys.Process,
         }
     }
     let cmd = curl_download_cmd(url, dest_path)
-    let out = std.sys.Process.run_status(cmd) catch {
+    let out = run_status_hidden(cmd) catch {
         e => fail MediaError { message: "启动 curl 下载失败: $e" }
     }
     match out.status {
@@ -246,7 +246,7 @@ pub fn download_file_via_curl(url: str, dest_path: str) needs { std.sys.Process,
     }
 }
 
-pub fn fetch_whisper_windows_x64_release(prefer_cuda: bool) -> ReleaseAsset needs { std.sys.Process } fails { MediaError } {
+pub fn fetch_whisper_windows_x64_release(prefer_cuda: bool) -> ReleaseAsset needs { std.sys.Process, std.sys.Fs } fails { MediaError } {
     let cmd = std.sys.Command {
         program: "curl"
         args: [
@@ -260,7 +260,7 @@ pub fn fetch_whisper_windows_x64_release(prefer_cuda: bool) -> ReleaseAsset need
         stderr: .Capture
         timeout_ns: 30000000000
     }
-    let out = std.sys.Process.run_status(cmd) catch {
+    let out = run_status_hidden(cmd) catch {
         e => fail MediaError { message: "请求 GitHub Releases API 失败: $e" }
     }
     match out.status {
@@ -280,7 +280,7 @@ pub fn extract_audio_wav(ffmpeg_bin: str, input_media: str, output_wav: str) nee
         }
     }
     let cmd = ffmpeg_extract_wav_cmd(ffmpeg_bin, input_media, output_wav)
-    let out = std.sys.Process.run_status(cmd) catch {
+    let out = run_status_hidden(cmd) catch {
         e => fail MediaError { message: "执行 ffmpeg 失败: $e" }
     }
     match out.status {
@@ -306,7 +306,7 @@ pub fn transcribe_wav_with_whisper(
         settings.enable_vad,
         settings.vad_model_path,
     )
-    let out = std.sys.Process.run_status(cmd) catch {
+    let out = run_status_hidden(cmd) catch {
         e => fail MediaError { message: "启动 whisper-cli 失败: $e" }
     }
     match out.status {
@@ -492,7 +492,7 @@ pub fn download_and_install_tinyasr_asset(spec: TinyAsrAssetSpec, dest_dir: str)
         }
     }
     let cmd = gunzip_in_place_cmd(gz_path)
-    let out = std.sys.Process.run_status(cmd) catch {
+    let out = run_status_hidden(cmd) catch {
         e => fail MediaError { message: "执行 gzip 解压失败: $e" }
     }
     match out.status {
@@ -598,7 +598,7 @@ pub fn transcribe_wav_with_tinyasr(
     let bin = resolve_tinyasr_bin(settings.tinyasr_bin_path)
     let json_path = "$output_prefix.tinyasr.json"
     let cmd = tinyasr_transcribe_cmd(bin, model_dir, wav_path, json_path, settings.tinyasr_language)
-    let out = std.sys.Process.run_status(cmd) catch {
+    let out = run_status_hidden(cmd) catch {
         e => fail MediaError { message: "启动 tinyasr-cli 失败 ($bin): $e" }
     }
     match out.status {

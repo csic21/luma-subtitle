@@ -1,0 +1,14 @@
+namespace luma_subtitle
+
+// Windows: luma_subtitle.exe is linked as a GUI subsystem binary so double-clicking it
+// never opens a console. CLI subcommands call this first so their output still reaches
+// the cmd.exe / PowerShell window that started the program (no-op elsewhere).
+priv extern service WinConsoleSys {
+    fn prepare_cli_console() -> () = "luma_win_prepare_cli_console"
+}
+
+pub fn prepare_cli_console() needs { WinConsoleSys } {
+    if std.os.target() is .Windows {
+        WinConsoleSys.prepare_cli_console()
+    }
+}

@@ -76,7 +76,7 @@ pub struct AppState {
     pub status_banner: str = "就绪 — Luma Subtitle 原生工作台"
     pub windows_x64_resolved: str = ""
     pub prefer_cuda_release: bool = true
-    pub update_status: str = "当前版本 v2.1.1（点击检查更新）"
+    pub update_status: str = "当前版本 v2.1.2（点击检查更新）"
     pub update_notes: str = ""
     pub update_release_url: str = RELEASES_PAGE_URL
     pub update_asset: Option<UpdateAsset> = .None

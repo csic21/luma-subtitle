@@ -1,7 +1,13 @@
 Package {
     name: "luma_subtitle"
-    version: "2.1.1"
+    version: "2.1.2"
     entry: "luma_subtitle.main"
+    windows: Windows { icon: "packaging/icons/icon.ico", product: "Luma Subtitle", description: "Luma Subtitle" }
+    ffi: Ffi {
+        symbols: ["luma_win_*"]
+        common: Link { c_sources: ["packaging/win/win_app.c"], c_flags: ["-std=c11"] }
+        windows: Link { libs: ["kernel32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+    }
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }

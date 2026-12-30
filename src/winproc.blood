@@ -1,0 +1,68 @@
+namespace luma_subtitle
+
+// Windows child-process hygiene.
+//
+// luma_subtitle.exe is a GUI subsystem binary, so Windows would create a fresh console
+// window for every console child (curl, ffmpeg, whisper-cli, gzip, tinyasr-cli).
+// Blood cannot pass CREATE_NO_WINDOW, so on Windows children are launched through the
+// GUI subsystem helper `luma-nowindow.exe` installed next to the app, which starts the
+// real program with CREATE_NO_WINDOW and forwards stdin/stdout/stderr and the exit code.
+// On macOS/Linux, and when the helper is not present (e.g. `blood run` from a checkout),
+// commands run unchanged.
+
+pub const WIN_NOWINDOW_HELPER: str = "luma-nowindow.exe"
+
+/// Directory containing the running executable, or .None.
+pub fn self_exe_dir() -> Option<str> needs { std.sys.Process } {
+    let exe = std.sys.Process.self_path() catch { _ => return .None }
+    parent_dir(exe)
+}
+
+pub fn windows_nowindow_helper_path() -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if !(std.os.target() is .Windows) {
+        return .None
+    }
+    if self_exe_dir() is .Some(dir) {
+        let p = "${strip_trailing_slashes(dir)}\\${WIN_NOWINDOW_HELPER}"
+        if std.sys.Fs.exists(p) catch { _ => false } {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+/// Wrap a command so it runs without flashing a console window on Windows.
+pub fn no_console_command(move cmd: std.sys.Command) -> std.sys.Command needs { std.sys.Process, std.sys.Fs } {
+    if windows_nowindow_helper_path() is .Some(helper) {
+        return wrap_with_helper(helper, move cmd)
+    }
+    cmd
+}
+
+pub fn wrap_with_helper(helper: str, move cmd: std.sys.Command) -> std.sys.Command {
+    let args: Vec<str> = []
+    if !cmd.cwd.trim().is_empty() {
+        args.push("--cwd")
+        args.push(cmd.cwd.clone())
+    }
+    args.push("--")
+    args.push(cmd.program.clone())
+    for i in 0..cmd.args.len() {
+        args.push(cmd.args[i].clone())
+    }
+    std.sys.Command {
+        program: helper.clone()
+        args: args
+        cwd: ""
+        env: cmd.env
+        stdout: cmd.stdout
+        stderr: cmd.stderr
+        timeout_ns: cmd.timeout_ns
+        raw_win_args: .None
+    }
+}
+
+/// Run a command (capturing output) without flashing a console window on Windows.
+pub fn run_status_hidden(move cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Process.run_status(no_console_command(cmd))?
+}
