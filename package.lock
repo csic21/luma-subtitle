@@ -64,16 +64,6 @@ Lock {
       path: "pkg/ui/authority"
     }
     LockedDep {
-      name: "ui.desktop"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.0.27"
-      commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
-      hash: "blake3:e4e07d8590da911b14f8192064170dc51ec9303924499fd6263daef58aa12a50"
-      path: "pkg/ui/desktop"
-      allow_ffi: true
-    }
-    LockedDep {
       name: "ui.doc"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

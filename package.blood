@@ -5,6 +5,9 @@ Package {
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
-        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        // Vendored from Blood v0.0.27 pkg/ui/desktop as a local workspace member so Blood's
+        // MSVC x86_64 external-package strict asm scanner does not reject Clang's <intrin.h>
+        // pulled in by <shlobj.h> in desktop_win.c.
+        Dep { name: "luma_desktop", source: .Path { path: "vendor/luma_desktop" }, allow_ffi: true }
     ]
 }

@@ -1,4 +1,4 @@
-name: Windows Blood Diagnostic
+name: Windows Blood Verification
 
 on:
   push:
@@ -11,7 +11,7 @@ env:
   BLOOD_VERSION: "0.0.27"
 
 jobs:
-  win-diag:
+  win-verify:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,6 +26,7 @@ jobs:
           Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v${{ env.BLOOD_VERSION }}/blood-${{ env.BLOOD_VERSION }}-windows-x86_64.zip" -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath $dest -Force
           $bin = Get-ChildItem -Path $dest -Recurse -Filter "blood.exe" | Select-Object -First 1
+          if (-not $bin) { throw "blood.exe not found" }
           Add-Content -Path $env:GITHUB_PATH -Value $bin.Directory.FullName
 
       - name: Set up MSVC x64 developer environment
@@ -33,51 +34,37 @@ jobs:
         with:
           arch: x64
 
-      - name: Run blood check to populate pkg cache and inspect clang -E output
+      - name: Ensure LLVM clang on PATH
         shell: pwsh
         run: |
-          $ErrorActionPreference = "Continue"
           $llvm = "C:\Program Files\LLVM\bin"
-          $vsLlvm = "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\Llvm\x64\bin"
-          Write-Host "=== C:\Program Files\LLVM\bin\clang.exe ==="
-          & "$llvm\clang.exe" --version
-          Write-Host "=== VS LLVM clang.exe ==="
-          if (Test-Path "$vsLlvm\clang.exe") { & "$vsLlvm\clang.exe" --version } else { Write-Host "not found" }
+          if (Test-Path -LiteralPath (Join-Path $llvm "clang.exe")) {
+            Add-Content -Path $env:GITHUB_PATH -Value $llvm
+          }
+          where.exe clang
+          clang --version
 
+      - name: Check, Test & Build (Release)
+        shell: bash
+        run: |
+          set -euo pipefail
           blood --version
           blood check
+          blood test
+          blood build --release
 
-          $pkgRoot = Join-Path $env:LOCALAPPDATA "blood\cache\v1\pkgs"
-          $desktopC = Get-ChildItem -Path $pkgRoot -Recurse -Filter "desktop_win.c" | Select-Object -First 1
-          $shellC = Get-ChildItem -Path $pkgRoot -Recurse -Filter "shell_win.c" | Select-Object -First 1
-          Write-Host "desktop_win.c = $($desktopC.FullName)"
-          Write-Host "shell_win.c = $($shellC.FullName)"
-
-          function Scan-Preprocessed($clangExe, $cFile, $label) {
-            Write-Host "=== Scanning $label with $clangExe ==="
-            $incDir = Split-Path (Split-Path $cFile -Parent) -Parent
-            $ppOut = Join-Path $env:RUNNER_TEMP "$label.i"
-            & $clangExe -E -std=c23 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE -DCOBJMACROS -fno-gnu-inline-asm -fno-asm-blocks -fno-autolink -I $incDir $cFile -o $ppOut
-            Write-Host "clang -E exit=$LASTEXITCODE size=$((Get-Item $ppOut -ErrorAction SilentlyContinue).Length)"
-            if (Test-Path $ppOut) {
-              $lastMarker = "(none)"
-              $hits = 0
-              $lineNum = 0
-              foreach ($line in [System.IO.File]::ReadLines($ppOut)) {
-                $lineNum++
-                if ($line.StartsWith("# ")) { $lastMarker = $line; continue }
-                if ($line -match '\b(__asm__|__asm|_asm|asm)\b') {
-                  $hits++
-                  if ($hits -le 15) {
-                    Write-Host "HIT #$hits at L$lineNum (under $lastMarker):"
-                    Write-Host "  $($line.Substring(0, [Math]::Min(220, $line.Length)))"
-                  }
-                }
-              }
-              Write-Host "Total asm keyword hits in $label = $hits"
-            }
-          }
-
-          if ($desktopC) { Scan-Preprocessed "$llvm\clang.exe" $desktopC.FullName "desktop_llvm20" }
-          if ($shellC) { Scan-Preprocessed "$llvm\clang.exe" $shellC.FullName "shell_llvm20" }
-          if ($desktopC -and (Test-Path "$vsLlvm\clang.exe")) { Scan-Preprocessed "$vsLlvm\clang.exe" $desktopC.FullName "desktop_vsllvm" }
+      - name: CLI smoke test & Windows ZIP packaging check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\luma_subtitle.exe version
+          Set-Content -Path smoke_in.srt -Value "1`n00:00:00,500 --> 00:00:02,000`nHello Windows Blood CI`n" -NoNewline
+          .\luma_subtitle.exe convert smoke_in.srt smoke_out.vtt
+          .\luma_subtitle.exe convert smoke_in.srt smoke_out.ass
+          if (-not (Select-String -Path smoke_out.vtt -Pattern "WEBVTT" -Quiet)) { throw "VTT smoke failed" }
+          if (-not (Select-String -Path smoke_out.ass -Pattern "Hello Windows Blood CI" -Quiet)) { throw "ASS smoke failed" }
+          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
+          Copy-Item "luma_subtitle.exe", "README.md", "README.zh-CN.md", "CHANGELOG.md" -Destination stage/
+          Compress-Archive -Path "stage/*" -DestinationPath "dist/luma-subtitle-test-windows-x86_64.zip" -Force
+          Get-Item "dist/luma-subtitle-test-windows-x86_64.zip" | Format-List Name, Length
+          Remove-Item -Force smoke_in.srt, smoke_out.vtt, smoke_out.ass

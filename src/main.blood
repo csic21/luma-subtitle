@@ -219,7 +219,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, st
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, CurlTransport, CurlUpdateTransport, ui.WindowHost, ui.desktop.Host.Live } {
+    provide { std.sys.Host, CurlTransport, CurlUpdateTransport, ui.WindowHost, luma_desktop.Host.Live } {
         let args = std.os.args()
         if args.is_empty() || args[0] == "--gui" {
             run_gui()

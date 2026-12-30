@@ -186,7 +186,7 @@ test "translation chunking saves checkpoint and resumes cleanly from failure" {
 }
 
 test "desktop ui state handles file picker import cue edit and export with Host.Memory" {
-    provide { std.sys.MemFs, std.sys.Process.Test, ui.desktop.Host.Memory, CompleteRemainingTransport, MockUpdateTransport } {
+    provide { std.sys.MemFs, std.sys.Process.Test, luma_desktop.Host.Memory, CompleteRemainingTransport, MockUpdateTransport } {
         let srt_path = "/media/demo.srt"
         let out_path = "/media/demo.ass"
         std.sys.Fs.make_dir_all("/media")?
@@ -197,7 +197,7 @@ test "desktop ui state handles file picker import cue edit and export with Host.
         sync_fields_from_settings(mut state)
 
         // Simulate native open-file dialog returning /media/demo.srt
-        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([srt_path.clone()]))
+        luma_desktop.MemoryDesktopCtrl.push_open_reply(.Some([srt_path.clone()]))
         handle_msg(mut state, Msg.ImportSubtitleFile)
         assert state.tasks.len() == 1
         assert state.tasks[0].segments.len() == 1
@@ -210,7 +210,7 @@ test "desktop ui state handles file picker import cue edit and export with Host.
         handle_msg(mut state, Msg.SetBilingualMode(2))
 
         // Simulate native save-file dialog returning /media/demo.ass
-        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(out_path.clone()))
+        luma_desktop.MemoryDesktopCtrl.push_save_reply(.Some(out_path.clone()))
         handle_msg(mut state, Msg.ExportSubtitles)
 
         let exported = std.sys.Fs.read_text(out_path)?
@@ -290,7 +290,7 @@ test "mock update check download and sha256 verification flow" {
 }
 
 test "desktop ui CheckForUpdate updates state and banner" {
-    provide { std.sys.MemFs, std.sys.Process.Test, ui.desktop.Host.Memory, CompleteRemainingTransport, MockUpdateTransport } {
+    provide { std.sys.MemFs, std.sys.Process.Test, luma_desktop.Host.Memory, CompleteRemainingTransport, MockUpdateTransport } {
         let state = AppState { settings_path: "/cfg/settings.json" }
         handle_msg(mut state, Msg.CheckForUpdate)
         assert state.update_has_new

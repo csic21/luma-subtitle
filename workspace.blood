@@ -1,0 +1,3 @@
+Workspace {
+    members: [".", "vendor/luma_desktop"]
+}
