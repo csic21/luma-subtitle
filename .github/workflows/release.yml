@@ -124,6 +124,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Git Bash puts /usr/bin/link.exe (coreutils) ahead of MSVC link.exe.
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            MSVC_LINK="$(find "/c/Program Files/Microsoft Visual Studio" "/c/Program Files (x86)/Microsoft Visual Studio" -type f -iname link.exe 2>/dev/null | grep -i '/bin/Hostx64/x64/link.exe' | head -n 1 || true)"
+            if [ -z "$MSVC_LINK" ]; then
+              echo "MSVC link.exe not found"
+              exit 1
+            fi
+            export PATH="$(dirname "$MSVC_LINK"):$PATH"
+            echo "Using MSVC linker: $MSVC_LINK"
+          fi
           cargo test --manifest-path tools/tinyasr-cli/Cargo.toml --offline
           cargo build --manifest-path tools/tinyasr-cli/Cargo.toml --release --offline
           if [ "${RUNNER_OS}" = "Windows" ]; then
