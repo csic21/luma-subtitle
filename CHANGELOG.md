@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.3 — 2026-12-31
+
+### Feature parity & UX polish vs original Tauri v1.2.9
+- **Task Queue**: added color-coded source type badges (`VIDEO` / `AUDIO` / `SRT`), status filter pills (`All` / `Active` / `Done` / `Failed`), a one-click **Retry Failed** action when failures exist, inline red error callouts on failed tasks, and compact translated/total cue counts (`12/48`).
+- **Subtitle Workbench**: added inline **Start / End timestamp editing** (`HH:MM:SS,mmm` with validation), one-click **global time-offset shift** (`-1.0s` / `-0.5s` / `+0.5s` / `+1.0s`), **Next Untranslated** cue navigation, translation completion percentage badge, and **Reveal Exported File** right beside Export.
+- **Settings & Translation API**: added one-click **LLM Provider Presets** (`OpenAI`, `DeepSeek`, `OpenRouter`, `SiliconFlow`, `Ollama (Local)`), a live **Test API Connection** button (validates cloud API keys, runs via `run_status_hidden` on Windows with zero console flash), **masked API Key** display with Edit/Hide toggle, and native **Browse...** pickers for Whisper model `.bin` and TinyASR model directory.
+- **Models, Environment & Localization**: added a live **Environment Readiness** panel (`ffmpeg`, `whisper-cli`, Whisper model, `tinyasr-cli`, TinyASR VAD/packs) with Re-check button, **Installed** status badges on already-downloaded Whisper and TinyASR packs, and cleaned up mixed Chinese/English strings across `简体中文` and `English` locales.
 ## 2.1.2 — 2026-12-30
 
 ### Windows: real installer and no console window

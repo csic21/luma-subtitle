@@ -210,3 +210,52 @@ pub fn save_settings(path: str, s: Settings) needs { std.sys.Fs } fails { std.sy
     let encoded = std.json.encode(normalized)
     std.sys.Fs.write_atomic(path, std.bytes.of_str(encoded).view_of())?
 }
+
+@derive(std.Eq, std.Show)
+pub struct ProviderPreset {
+    pub id: str
+    pub name: str
+    pub base_url: str
+    pub model: str
+    pub is_complete: bool
+    pub requires_key: bool
+}
+
+pub fn llm_provider_presets() -> Vec<ProviderPreset> {
+    [
+        ProviderPreset { id: "openai", name: "OpenAI", base_url: "https://api.openai.com", model: "gpt-4o-mini", is_complete: false, requires_key: true },
+        ProviderPreset { id: "deepseek", name: "DeepSeek", base_url: "https://api.deepseek.com", model: "deepseek-chat", is_complete: false, requires_key: true },
+        ProviderPreset { id: "openrouter", name: "OpenRouter", base_url: "https://openrouter.ai/api", model: "openai/gpt-4o-mini", is_complete: false, requires_key: true },
+        ProviderPreset { id: "siliconflow", name: "SiliconFlow", base_url: "https://api.siliconflow.cn", model: "Qwen/Qwen2.5-7B-Instruct", is_complete: false, requires_key: true },
+        ProviderPreset { id: "ollama", name: "Ollama (Local)", base_url: "http://127.0.0.1:11434", model: "qwen2.5:7b", is_complete: false, requires_key: false },
+    ]
+}
+
+pub fn find_provider_preset(id: str) -> Option<ProviderPreset> {
+    let want = id.trim().lower()
+    let presets = llm_provider_presets()
+    for i in 0..presets.len() {
+        if presets[i].id == want {
+            return .Some(presets[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn is_local_base_url(base_url: str) -> bool {
+    let lower = base_url.trim().lower()
+    lower.contains("://localhost") || lower.contains("://127.0.0.1") || lower.contains("://0.0.0.0") || lower.contains("://[::1]")
+}
+
+pub fn mask_api_key(key: str) -> str {
+    let trimmed = key.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if trimmed.len() <= 8 {
+        return "••••••••"
+    }
+    let head = trimmed[0..4].clone()
+    let tail = trimmed[(trimmed.len() - 4)..trimmed.len()].clone()
+    "$head••••$tail"
+}

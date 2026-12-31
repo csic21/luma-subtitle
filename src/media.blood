@@ -624,3 +624,109 @@ pub fn transcribe_wav(
         .Whisper => transcribe_wav_with_whisper(settings, wav_path, output_prefix)?
     }
 }
+
+@derive(std.Eq, std.Show)
+pub struct EnvCheckReport {
+    pub ffmpeg_ok: bool
+    pub ffmpeg_detail: str
+    pub whisper_bin_ok: bool
+    pub whisper_bin_detail: str
+    pub whisper_model_ok: bool
+    pub whisper_model_detail: str
+    pub tinyasr_bin_ok: bool
+    pub tinyasr_bin_detail: str
+    pub tinyasr_vad_ok: bool
+    pub tinyasr_packs_installed: u64
+}
+
+pub fn default_env_report() -> EnvCheckReport {
+    EnvCheckReport {
+        ffmpeg_ok: false
+        ffmpeg_detail: ""
+        whisper_bin_ok: false
+        whisper_bin_detail: ""
+        whisper_model_ok: false
+        whisper_model_detail: ""
+        tinyasr_bin_ok: false
+        tinyasr_bin_detail: ""
+        tinyasr_vad_ok: false
+        tinyasr_packs_installed: 0
+    }
+}
+
+fn probe_binary_available(bin: str, probe_arg: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let trimmed = bin.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    if std.sys.Fs.exists(trimmed) catch { _ => false } {
+        return true
+    }
+    let cmd = std.sys.Command {
+        program: trimmed.clone()
+        args: [probe_arg.clone()]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 4000000000
+    }
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(run_status_hidden(cmd)?)
+    } catch {
+        _ => .None
+    }
+    out_opt is .Some(_)
+}
+
+pub fn is_whisper_preset_installed(preset: WhisperModelPreset, settings: Settings) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let managed = "${config_dir()}/models/${preset.file_name}"
+    if std.sys.Fs.exists(managed) catch { _ => false } {
+        return true
+    }
+    let configured = settings.whisper_model_path.trim()
+    if !configured.is_empty() && configured.ends_with(preset.file_name) {
+        return std.sys.Fs.exists(configured) catch { _ => false }
+    }
+    false
+}
+
+pub fn is_tinyasr_pack_installed(pack_id: str, settings: Settings) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = if settings.tinyasr_model_dir.trim().is_empty() {
+        default_tinyasr_model_dir()
+    } else {
+        settings.tinyasr_model_dir.trim().clone()
+    }
+    let model_ok = std.sys.Fs.exists(tinyasr_pack_file_path(dir, pack_id)) catch { _ => false }
+    let vad_ok = std.sys.Fs.exists(tinyasr_vad_file_path(dir)) catch { _ => false }
+    model_ok && vad_ok
+}
+
+pub fn check_environment_status(settings: Settings) -> EnvCheckReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let norm = normalize_settings(settings)
+    let ff_ok = probe_binary_available(norm.ffmpeg_path, "-version")
+    let wb_ok = probe_binary_available(norm.whisper_bin_path, "--help")
+    let wm_ok = !norm.whisper_model_path.is_empty() && (std.sys.Fs.exists(norm.whisper_model_path) catch { _ => false })
+    let ta_resolved = resolve_tinyasr_bin(norm.tinyasr_bin_path)
+    let ta_ok = probe_binary_available(ta_resolved, "--help")
+    let ta_dir = if norm.tinyasr_model_dir.is_empty() { default_tinyasr_model_dir() } else { norm.tinyasr_model_dir.clone() }
+    let ta_vad = std.sys.Fs.exists(tinyasr_vad_file_path(ta_dir)) catch { _ => false }
+    let packs = tinyasr_model_packs()
+    let installed: u64 = 0
+    for i in 0..packs.len() {
+        if std.sys.Fs.exists(tinyasr_pack_file_path(ta_dir, packs[i].id)) catch { _ => false } {
+            installed += 1
+        }
+    }
+    EnvCheckReport {
+        ffmpeg_ok: ff_ok
+        ffmpeg_detail: norm.ffmpeg_path.clone()
+        whisper_bin_ok: wb_ok
+        whisper_bin_detail: norm.whisper_bin_path.clone()
+        whisper_model_ok: wm_ok
+        whisper_model_detail: norm.whisper_model_path.clone()
+        tinyasr_bin_ok: ta_ok
+        tinyasr_bin_detail: ta_resolved
+        tinyasr_vad_ok: ta_vad
+        tinyasr_packs_installed: installed
+    }
+}

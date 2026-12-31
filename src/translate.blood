@@ -411,3 +411,32 @@ pub fn translate_with_resume(
         error_message: .None
     }
 }
+
+pub fn test_api_connection(settings: Settings) -> str needs { HttpTransport } fails { TranslateError } {
+    let norm = normalize_settings(settings)
+    if norm.model.trim().is_empty() {
+        fail TranslateError { message: "模型名称不能为空" }
+    }
+    if !is_local_base_url(norm.base_url) && norm.api_key.trim().is_empty() {
+        fail TranslateError { message: "云端 API 需要填写 API Key（本地 Ollama 可留空）" }
+    }
+    let url = chat_completions_url(norm.base_url, norm.base_url_is_complete)
+    let model_json = std.json.encode(norm.model)
+    let body = "{\"model\":$model_json,\"temperature\":0,\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"Reply OK\"}]}"
+    let raw = HttpTransport.post_json(url, norm.api_key, body)?
+    let root = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let choices_opt = root.get_field("choices") catch {
+        e => fail TranslateError { message: "API 返回不是有效 JSON: ${e.format()}" }
+    }
+    let .Some(choices_cur) = choices_opt else {
+        fail TranslateError { message: "API 响应缺少 choices 字段" }
+    }
+    let c = choices_cur
+    let first_opt = c.next_elem() catch {
+        e => fail TranslateError { message: "解析 choices 失败: ${e.format()}" }
+    }
+    if first_opt is .None {
+        fail TranslateError { message: "API 返回了空的 choices" }
+    }
+    "OK · ${norm.model}"
+}

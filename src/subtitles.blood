@@ -694,3 +694,50 @@ pub fn source_fingerprint(segments: [SubtitleSegment]) -> str {
     }
     hex
 }
+
+pub fn shift_segments_ms(segments: [SubtitleSegment], delta_ms: i64) -> Vec<SubtitleSegment> {
+    let out: Vec<SubtitleSegment> = []
+    for i in 0..segments.len() {
+        let seg = segments[i]
+        let new_start: u64 = if delta_ms >= 0 {
+            seg.start_ms + delta_ms.to_u64()
+        } else {
+            let sub = (-delta_ms).to_u64()
+            if seg.start_ms > sub { seg.start_ms - sub } else { 0u64 }
+        }
+        let new_end: u64 = if delta_ms >= 0 {
+            seg.end_ms + delta_ms.to_u64()
+        } else {
+            let sub = (-delta_ms).to_u64()
+            if seg.end_ms > sub { seg.end_ms - sub } else { 0u64 }
+        }
+        let clamped_end = if new_end < new_start { new_start } else { new_end }
+        out.push(SubtitleSegment {
+            id: seg.id
+            start_ms: new_start
+            end_ms: clamped_end
+            text: seg.text.clone()
+        })
+    }
+    out
+}
+
+pub fn next_untranslated_index(
+    segments: [SubtitleSegment],
+    translations: [TranslatedSegment],
+    after_idx: u64,
+) -> Option<u64> {
+    let n = segments.len()
+    if n == 0 {
+        return .None
+    }
+    let start = if after_idx + 1 < n { after_idx + 1 } else { 0 }
+    for step in 0..n {
+        let idx = (start + step) % n
+        let tr_text = find_translation(translations, segments[idx].id) ?? ""
+        if tr_text.trim().is_empty() {
+            return .Some(idx)
+        }
+    }
+    .None
+}

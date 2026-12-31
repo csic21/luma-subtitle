@@ -501,3 +501,81 @@ test "updater scripts quote paths safely on macos linux and windows" {
     assert ws.contains("tinyasr-cli.exe")
     assert ws.contains("Start-Process -FilePath $$Exe")
 }
+
+test "provider presets, local base url detection, and api key masking" {
+    let presets = llm_provider_presets()
+    assert presets.len() >= 5
+    let .Some(ds) = find_provider_preset("deepseek") else { assert false; return }
+    assert ds.base_url == "https://api.deepseek.com"
+    assert ds.model == "deepseek-chat"
+    assert ds.requires_key
+    let .Some(ol) = find_provider_preset("ollama") else { assert false; return }
+    assert !ol.requires_key
+    assert is_local_base_url(ol.base_url)
+    assert is_local_base_url("http://localhost:11434")
+    assert !is_local_base_url("https://api.openai.com")
+    assert mask_api_key("") == ""
+    assert mask_api_key("short") == "••••••••"
+    assert mask_api_key("sk-proj-1234567890abcd") == "sk-p••••abcd"
+}
+
+test "shift_segments_ms and next_untranslated_index" {
+    let segs: Vec<SubtitleSegment> = [
+        SubtitleSegment { id: 1, start_ms: 400, end_ms: 1200, text: "First" },
+        SubtitleSegment { id: 2, start_ms: 1500, end_ms: 2500, text: "Second" },
+        SubtitleSegment { id: 3, start_ms: 3000, end_ms: 4000, text: "Third" },
+    ]
+    let plus = shift_segments_ms(segs, 500)
+    assert plus[0].start_ms == 900 && plus[0].end_ms == 1700
+    let minus = shift_segments_ms(segs, -1000)
+    assert minus[0].start_ms == 0 && minus[0].end_ms == 200
+    assert minus[1].start_ms == 500 && minus[1].end_ms == 1500
+
+    let trs: Vec<TranslatedSegment> = [
+        TranslatedSegment { id: 1, text: "第一句" },
+        TranslatedSegment { id: 3, text: "第三句" },
+    ]
+    assert next_untranslated_index(segs, trs, 0) == .Some(1)
+    assert next_untranslated_index(segs, trs, 1) == .Some(1)
+    let all_trs: Vec<TranslatedSegment> = [
+        TranslatedSegment { id: 1, text: "一" },
+        TranslatedSegment { id: 2, text: "二" },
+        TranslatedSegment { id: 3, text: "三" },
+    ]
+    assert next_untranslated_index(segs, all_trs, 0) is .None
+}
+
+layer MockConnOkTransport: HttpTransport {
+    fn post_json(_url: str, _api_key: str, _body_json: str) -> str fails { TranslateError } {
+        "{\"choices\":[{\"message\":{\"content\":\"OK\"}}]}"
+    }
+}
+
+test "test_api_connection validates cloud api key and parses ok response" {
+    provide { MockConnOkTransport } {
+        // Cloud API without key must fail cleanly before HTTP call
+        let bad = Settings { base_url: "https://api.openai.com", model: "gpt-4o-mini", api_key: "" }
+        let failed_as_expected = try { let _ = test_api_connection(bad)?; false } catch { _ => true }
+        assert failed_as_expected
+
+        // Local Ollama without key succeeds
+        let local = Settings { base_url: "http://127.0.0.1:11434", model: "qwen2.5:7b", api_key: "" }
+        let ok_local = test_api_connection(local) catch { _ => "" }
+        assert ok_local == "OK · qwen2.5:7b"
+
+        // Cloud API with key succeeds
+        let cloud = Settings { base_url: "https://api.deepseek.com", model: "deepseek-chat", api_key: "sk-test-12345" }
+        let ok_cloud = test_api_connection(cloud) catch { _ => "" }
+        assert ok_cloud == "OK · deepseek-chat"
+    }
+}
+
+test "task_matches_filter classifies active, done, and failed tasks" {
+    let t_pend = MediaTask { id: 1, media_path: "a.mp4", work_dir: "/tmp", status: .Pending }
+    let t_done = MediaTask { id: 2, media_path: "b.mp4", work_dir: "/tmp", status: .Done }
+    let t_fail = MediaTask { id: 3, media_path: "c.mp4", work_dir: "/tmp", status: .Failed }
+    assert task_matches_filter(t_pend, 0) && task_matches_filter(t_done, 0) && task_matches_filter(t_fail, 0)
+    assert task_matches_filter(t_pend, 1) && !task_matches_filter(t_done, 1) && !task_matches_filter(t_fail, 1)
+    assert task_matches_filter(t_done, 2) && !task_matches_filter(t_pend, 2)
+    assert task_matches_filter(t_fail, 3) && !task_matches_filter(t_done, 3)
+}
