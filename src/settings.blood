@@ -136,10 +136,23 @@ pub fn normalize_settings(s: Settings) -> Settings {
 
 pub fn strip_trailing_slashes(raw: str) -> str {
     let end = raw.len()
-    while end > 0 && raw.byte(end - 1) == '/' {
+    while end > 0 && (raw.byte(end - 1) == '/' || raw.byte(end - 1) == '\\') {
         end -= 1
     }
     raw[0..end].clone()
+}
+
+pub fn temp_dir() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        if std.sys.Env.var_non_empty("TEMP") is .Some(t) { return strip_trailing_slashes(t) }
+        if std.sys.Env.var_non_empty("TMP") is .Some(t) { return strip_trailing_slashes(t) }
+        if std.sys.Env.var_non_empty("TMPDIR") is .Some(t) { return strip_trailing_slashes(t) }
+        return "."
+    }
+    if std.sys.Env.var_non_empty("TMPDIR") is .Some(t) { return strip_trailing_slashes(t) }
+    if std.sys.Env.var_non_empty("TEMP") is .Some(t) { return strip_trailing_slashes(t) }
+    if std.sys.Env.var_non_empty("TMP") is .Some(t) { return strip_trailing_slashes(t) }
+    "/tmp"
 }
 
 pub fn chat_completions_url(base_url: str, is_complete: bool) -> str {
@@ -175,6 +188,10 @@ pub fn config_dir() -> str needs { std.sys.Env } {
 
 pub fn settings_file_path() -> str needs { std.sys.Env } {
     "${config_dir()}/settings.json"
+}
+
+pub fn tasks_file_path() -> str needs { std.sys.Env } {
+    "${config_dir()}/tasks.json"
 }
 
 pub fn parent_dir(path: str) -> Option<str> {

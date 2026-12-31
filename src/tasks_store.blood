@@ -1,0 +1,122 @@
+namespace luma_subtitle
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PersistedTask {
+    pub id: u64
+    pub media_path: str
+    pub source_kind: str = "video"
+    pub output_dir: str = ""
+    pub work_dir: str = ""
+    pub status: str = "pending"
+    pub segments: Vec<SubtitleSegment> = []
+    pub translations: Vec<TranslatedSegment> = []
+    pub exported_path: str = ""
+    pub progress: f32 = 0.0
+    pub last_message: str = ""
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct TaskQueueStore {
+    pub version: u32 = 1
+    pub next_task_id: u64 = 1
+    pub selected_task: u64 = 0
+    pub tasks: Vec<PersistedTask> = []
+}
+
+pub fn task_status_to_str(st: TaskStatus) -> str {
+    match st {
+        .Pending => "pending"
+        .Extracting => "extracting"
+        .Transcribing => "transcribing"
+        .Translating => "translating"
+        .PartialResumable => "partial_resumable"
+        .Done => "done"
+        .Failed => "failed"
+    }
+}
+
+pub fn task_status_from_str_for_load(raw: str) -> TaskStatus {
+    match raw.trim().lower() {
+        "done" => .Done
+        "partial_resumable" => .PartialResumable
+        "failed" => .Failed
+        // Any in-flight status from an interrupted/crashed run resets to Pending on startup.
+        _ => .Pending
+    }
+}
+
+pub fn save_task_queue(
+    path: str,
+    tasks: [MediaTask],
+    next_task_id: u64,
+    selected_task: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if parent_dir(path) is .Some(dir) {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    let items: Vec<PersistedTask> = []
+    for i in 0..tasks.len() {
+        let t = tasks[i]
+        items.push(PersistedTask {
+            id: t.id
+            media_path: t.media_path.clone()
+            source_kind: t.source_kind.clone()
+            output_dir: t.output_dir.clone()
+            work_dir: t.work_dir.clone()
+            status: task_status_to_str(t.status)
+            segments: t.segments.clone()
+            translations: t.translations.clone()
+            exported_path: t.exported_path.clone()
+            progress: t.progress
+            last_message: t.last_message.clone()
+        })
+    }
+    let store = TaskQueueStore {
+        version: 1
+        next_task_id: next_task_id
+        selected_task: selected_task
+        tasks: items
+    }
+    let encoded = std.json.encode(store)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(encoded).view_of())?
+}
+
+pub fn load_task_queue(path: str) -> (Vec<MediaTask>, u64, u64) needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { _ => false }
+    if !exists {
+        return ([], 1, 0)
+    }
+    let body = std.sys.Fs.read_text(path) catch { _ => return ([], 1, 0) }
+    let store = std.json.decode<TaskQueueStore>(body) catch { _ => return ([], 1, 0) }
+    let out: Vec<MediaTask> = []
+    let max_id: u64 = 0
+    for i in 0..store.tasks.len() {
+        let p = store.tasks[i]
+        if p.id > max_id {
+            max_id = p.id
+        }
+        let st = task_status_from_str_for_load(p.status)
+        let msg = if (p.status == "extracting" || p.status == "transcribing" || p.status == "translating") {
+            "上次运行中断，已重置为待处理"
+        } else {
+            p.last_message.clone()
+        }
+        out.push(MediaTask {
+            id: p.id
+            media_path: p.media_path.clone()
+            source_kind: if p.source_kind.trim().is_empty() { detect_source_kind(p.media_path) } else { p.source_kind.clone() }
+            output_dir: p.output_dir.clone()
+            work_dir: p.work_dir.clone()
+            status: st
+            selected: false
+            segments: p.segments.clone()
+            translations: p.translations.clone()
+            exported_path: p.exported_path.clone()
+            progress: p.progress
+            last_message: msg
+        })
+    }
+    let next_id = if store.next_task_id > max_id { store.next_task_id } else { max_id + 1 }
+    let sel = if out.is_empty() { 0 } else if store.selected_task < out.len() { store.selected_task } else { 0 }
+    (out, next_id, sel)
+}

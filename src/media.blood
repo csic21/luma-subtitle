@@ -230,19 +230,60 @@ pub fn curl_download_cmd(url: str, dest_path: str) -> std.sys.Command {
     }
 }
 
+pub fn resolve_tool_bin(configured: str, default_name: str) -> str needs { std.sys.Fs } {
+    let trimmed = configured.trim()
+    let name = if trimmed.is_empty() { default_name.clone() } else { trimmed.clone() }
+    if std.os.target() is .MacOs && name == default_name {
+        let brew_arm = "/opt/homebrew/bin/$default_name"
+        if std.sys.Fs.exists(brew_arm) catch { _ => false } {
+            return brew_arm
+        }
+        let brew_intel = "/usr/local/bin/$default_name"
+        if std.sys.Fs.exists(brew_intel) catch { _ => false } {
+            return brew_intel
+        }
+    }
+    name
+}
+
 pub fn download_file_via_curl(url: str, dest_path: str) needs { std.sys.Process, std.sys.Fs } fails { MediaError } {
     if parent_dir(dest_path) is .Some(dir) {
         std.sys.Fs.make_dir_all(dir) catch {
             e => fail MediaError { message: "创建下载目录失败: $e" }
         }
     }
-    let cmd = curl_download_cmd(url, dest_path)
+    let part_path = "$dest_path.part"
+    std.sys.Fs.remove(part_path) catch { _ => () }
+    let cmd = curl_download_cmd(url, part_path)
     let out = run_status_hidden(cmd) catch {
-        e => fail MediaError { message: "启动 curl 下载失败: $e" }
+        e => {
+            std.sys.Fs.remove(part_path) catch { _ => () }
+            fail MediaError { message: "启动 curl 下载失败: $e" }
+        }
     }
     match out.status {
         .Code(0) => ()
-        _ => fail MediaError { message: "curl 下载失败: ${out.stderr.trim()}" }
+        _ => {
+            std.sys.Fs.remove(part_path) catch { _ => () }
+            fail MediaError { message: "curl 下载失败: ${out.stderr.trim()}" }
+        }
+    }
+    let st = std.sys.Fs.stat(part_path) catch {
+        e => {
+            std.sys.Fs.remove(part_path) catch { _ => () }
+            fail MediaError { message: "校验下载文件失败: $e" }
+        }
+    }
+    if st.len == 0 {
+        std.sys.Fs.remove(part_path) catch { _ => () }
+        fail MediaError { message: "下载得到空文件（0 字节），已清理临时文件" }
+    }
+    std.sys.Fs.remove(dest_path) catch { _ => () }
+    std.sys.Fs.rename(part_path, dest_path) catch {
+        e => {
+            std.sys.Fs.remove(part_path) catch { _ => () }
+            fail MediaError { message: "原子写入目标文件失败: $e" }
+        }
     }
 }
 
@@ -279,7 +320,8 @@ pub fn extract_audio_wav(ffmpeg_bin: str, input_media: str, output_wav: str) nee
             e => fail MediaError { message: "创建音频临时目录失败: $e" }
         }
     }
-    let cmd = ffmpeg_extract_wav_cmd(ffmpeg_bin, input_media, output_wav)
+    let resolved_ff = resolve_tool_bin(ffmpeg_bin, "ffmpeg")
+    let cmd = ffmpeg_extract_wav_cmd(resolved_ff, input_media, output_wav)
     let out = run_status_hidden(cmd) catch {
         e => fail MediaError { message: "执行 ffmpeg 失败: $e" }
     }
@@ -297,8 +339,9 @@ pub fn transcribe_wav_with_whisper(
     if settings.whisper_model_path.trim().is_empty() {
         fail MediaError { message: "尚未配置 Whisper 模型路径（ggml-*.bin）" }
     }
+    let resolved_wb = resolve_tool_bin(settings.whisper_bin_path, "whisper-cli")
     let cmd = whisper_transcribe_cmd(
-        settings.whisper_bin_path,
+        resolved_wb,
         settings.whisper_model_path,
         wav_path,
         output_prefix,
@@ -466,14 +509,22 @@ pub fn verify_file_sha256(path: str, expected_sha256: str) needs { std.sys.Fs } 
     }
 }
 
-pub fn gunzip_in_place_cmd(gz_path: str) -> std.sys.Command {
-    std.sys.Command {
-        program: "gzip"
-        args: ["-df", gz_path.clone()]
-        cwd: ""
-        stdout: .Capture
-        stderr: .Capture
-        timeout_ns: 0
+pub fn gunzip_file(gz_path: str, out_path: str) needs { std.sys.Fs } fails { MediaError } {
+    let gz_bytes = std.sys.Fs.read(gz_path) catch {
+        e => fail MediaError { message: "读取 gzip 压缩包失败 ($gz_path): $e" }
+    }
+    // 1 GiB upper bound covers all TinyASR .tzf and Silero VAD .onnx assets safely.
+    let raw = std.compress.gzip.decompress(gz_bytes.view_of(), 1_073_741_824) catch {
+        e => fail MediaError { message: "内置 gzip 解压失败 ($gz_path): $e" }
+    }
+    if raw.is_empty() {
+        fail MediaError { message: "gzip 解压结果为空 ($gz_path)" }
+    }
+    if parent_dir(out_path) is .Some(dir) {
+        std.sys.Fs.make_dir_all(dir) catch { _ => () }
+    }
+    std.sys.Fs.write_atomic(out_path, raw.view_of()) catch {
+        e => fail MediaError { message: "写入解压后的模型文件失败 ($out_path): $e" }
     }
 }
 
@@ -484,20 +535,43 @@ pub fn download_and_install_tinyasr_asset(spec: TinyAsrAssetSpec, dest_dir: str)
     let base = strip_trailing_slashes(dest_dir)
     let gz_path = "$base/${spec.archive_name}"
     let out_path = "$base/${spec.output_name}"
-    download_file_via_curl(spec.url, gz_path)?
-    verify_file_sha256(gz_path, spec.gzip_sha256) catch {
-        e => {
-            std.sys.Fs.remove(gz_path) catch { _ => () }
-            fail e
+
+    // Verify existing archive SHA-256 first so "Re-verify" never redownloads valid files.
+    let gz_valid = if std.sys.Fs.exists(gz_path) catch { _ => false } {
+        try {
+            verify_file_sha256(gz_path, spec.gzip_sha256)?
+            true
+        } catch {
+            _ => false
+        }
+    } else {
+        false
+    }
+
+    if !gz_valid {
+        download_file_via_curl(spec.url, gz_path)?
+        verify_file_sha256(gz_path, spec.gzip_sha256) catch {
+            e => {
+                std.sys.Fs.remove(gz_path) catch { _ => () }
+                fail e
+            }
         }
     }
-    let cmd = gunzip_in_place_cmd(gz_path)
-    let out = run_status_hidden(cmd) catch {
-        e => fail MediaError { message: "执行 gzip 解压失败: $e" }
+
+    let out_ready = if gz_valid && (std.sys.Fs.exists(out_path) catch { _ => false }) {
+        let st_ok = try {
+            let st = std.sys.Fs.stat(out_path)?
+            st.len > 0
+        } catch {
+            _ => false
+        }
+        st_ok
+    } else {
+        false
     }
-    match out.status {
-        .Code(0) => ()
-        _ => fail MediaError { message: "解压 ${spec.archive_name} 失败: ${out.stderr.trim()}" }
+
+    if !out_ready {
+        gunzip_file(gz_path, out_path)?
     }
     out_path
 }
@@ -515,11 +589,27 @@ pub fn download_tinyasr_pack(pack_id_or_lang: str, model_dir: str) -> str needs 
     download_and_install_tinyasr_asset(pack, "$root/packs/${pack.id}")?
 }
 
-pub fn tinyasr_bin_search_candidates(configured: str, home_dir: str, cfg_dir: str) -> Vec<str> {
+pub fn tinyasr_bin_search_candidates_with_exe(
+    configured: str,
+    exe_dir: Option<str>,
+    home_dir: str,
+    cfg_dir: str,
+) -> Vec<str> {
     let out: Vec<str> = []
     let trimmed = configured.trim()
     if !trimmed.is_empty() && trimmed != "tinyasr-cli" && trimmed != "tinyasr-cli.exe" {
         out.push(trimmed.clone())
+    }
+    if exe_dir is .Some(ed) && !ed.trim().is_empty() {
+        let e = strip_trailing_slashes(ed.trim())
+        if std.os.target() is .Windows {
+            out.push("$e\\tinyasr-cli.exe")
+            out.push("$e/tinyasr-cli.exe")
+            out.push("$e/tinyasr-cli")
+        } else {
+            out.push("$e/tinyasr-cli")
+            out.push("$e/tinyasr-cli.exe")
+        }
     }
     out.push("./tinyasr-cli")
     out.push("./tinyasr-cli.exe")
@@ -538,10 +628,14 @@ pub fn tinyasr_bin_search_candidates(configured: str, home_dir: str, cfg_dir: st
     out
 }
 
-pub fn resolve_tinyasr_bin(configured: str) -> str needs { std.sys.Env, std.sys.Fs } {
+pub fn tinyasr_bin_search_candidates(configured: str, home_dir: str, cfg_dir: str) -> Vec<str> {
+    tinyasr_bin_search_candidates_with_exe(configured, .None, home_dir, cfg_dir)
+}
+
+pub fn resolve_tinyasr_bin(configured: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let home = std.sys.Env.var_non_empty("HOME") ?? (std.sys.Env.var_non_empty("USERPROFILE") ?? "")
     let cfg = config_dir()
-    let candidates = tinyasr_bin_search_candidates(configured, home, cfg)
+    let candidates = tinyasr_bin_search_candidates_with_exe(configured, self_exe_dir(), home, cfg)
     for i in 0..candidates.len() {
         let exists = std.sys.Fs.exists(candidates[i]) catch { _ => false }
         if exists {
@@ -654,7 +748,15 @@ pub fn default_env_report() -> EnvCheckReport {
     }
 }
 
-fn probe_binary_available(bin: str, probe_arg: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+pub fn exit_status_indicates_binary_found(status: std.sys.Exit) -> bool {
+    match status {
+        .Code(127) | .Code(126) => false
+        .Code(_) => true
+        _ => false
+    }
+}
+
+pub fn probe_binary_available(bin: str, probe_arg: str) -> bool needs { std.sys.Process, std.sys.Fs } {
     let trimmed = bin.trim()
     if trimmed.is_empty() {
         return false
@@ -675,7 +777,10 @@ fn probe_binary_available(bin: str, probe_arg: str) -> bool needs { std.sys.Proc
     } catch {
         _ => .None
     }
-    out_opt is .Some(_)
+    match out_opt {
+        .Some(out) => exit_status_indicates_binary_found(out.status)
+        .None => false
+    }
 }
 
 pub fn is_whisper_preset_installed(preset: WhisperModelPreset, settings: Settings) -> bool needs { std.sys.Env, std.sys.Fs } {
@@ -703,8 +808,10 @@ pub fn is_tinyasr_pack_installed(pack_id: str, settings: Settings) -> bool needs
 
 pub fn check_environment_status(settings: Settings) -> EnvCheckReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let norm = normalize_settings(settings)
-    let ff_ok = probe_binary_available(norm.ffmpeg_path, "-version")
-    let wb_ok = probe_binary_available(norm.whisper_bin_path, "--help")
+    let ff_resolved = resolve_tool_bin(norm.ffmpeg_path, "ffmpeg")
+    let wb_resolved = resolve_tool_bin(norm.whisper_bin_path, "whisper-cli")
+    let ff_ok = probe_binary_available(ff_resolved, "-version")
+    let wb_ok = probe_binary_available(wb_resolved, "--help")
     let wm_ok = !norm.whisper_model_path.is_empty() && (std.sys.Fs.exists(norm.whisper_model_path) catch { _ => false })
     let ta_resolved = resolve_tinyasr_bin(norm.tinyasr_bin_path)
     let ta_ok = probe_binary_available(ta_resolved, "--help")
@@ -719,9 +826,9 @@ pub fn check_environment_status(settings: Settings) -> EnvCheckReport needs { st
     }
     EnvCheckReport {
         ffmpeg_ok: ff_ok
-        ffmpeg_detail: norm.ffmpeg_path.clone()
+        ffmpeg_detail: ff_resolved
         whisper_bin_ok: wb_ok
-        whisper_bin_detail: norm.whisper_bin_path.clone()
+        whisper_bin_detail: wb_resolved
         whisper_model_ok: wm_ok
         whisper_model_detail: norm.whisper_model_path.clone()
         tinyasr_bin_ok: ta_ok

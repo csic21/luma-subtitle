@@ -21,6 +21,7 @@ pub struct TranslationOutcome {
     pub resumed_from_checkpoint: u64
     pub completed: bool
     pub error_message: Option<str>
+    pub warnings: Vec<str> = []
 }
 
 /// Swappable HTTP POST transport so production uses system `curl` (audited OS TLS,
@@ -29,9 +30,61 @@ pub service HttpTransport default CurlTransport {
     fn post_json(url: str, api_key: str, body_json: str) -> str fails { TranslateError }
 }
 
-pub layer CurlTransport: HttpTransport needs { std.sys.Process, std.sys.Fs } {
+fn sanitize_error_snippet(raw: str, max_len: u64) -> str {
+    let s = raw.trim()
+    if s.is_empty() {
+        return ""
+    }
+    let out = ""
+    let prev_space = false
+    for i in 0..s.len() {
+        if out.len() >= max_len {
+            out.push("...")
+            break
+        }
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' || b == '\t' || b == ' ' {
+            if !prev_space {
+                out.push(" ")
+                prev_space = true
+            }
+        } else {
+            out.push(s[i..(i + 1)])
+            prev_space = false
+        }
+    }
+    out.trim().clone()
+}
+
+pub fn parse_curl_http_response(raw_stdout: str) -> str fails { TranslateError } {
+    let last_nl = raw_stdout.len()
+    let i = raw_stdout.len()
+    while i > 0 {
+        i -= 1
+        if raw_stdout.byte(i) == '\n' {
+            last_nl = i
+            break
+        }
+    }
+    if last_nl >= raw_stdout.len() {
+        fail TranslateError { message: "翻译 API 响应格式异常（缺少 HTTP 状态码）" }
+    }
+    let body = raw_stdout[0..last_nl].clone()
+    let code_str = raw_stdout[(last_nl + 1)..raw_stdout.len()].trim()
+    let code = parse_u64_digits(code_str) ?? 0
+    if code >= 200 && code < 300 {
+        return body
+    }
+    let snippet = sanitize_error_snippet(body, 240)
+    if snippet.is_empty() {
+        fail TranslateError { message: "翻译 API 返回 HTTP $code" }
+    }
+    fail TranslateError { message: "翻译 API 返回 HTTP $code: $snippet" }
+}
+
+pub layer CurlTransport: HttpTransport needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     fn post_json(url: str, api_key: str, body_json: str) -> str fails { TranslateError } {
-        let tmp_req = "/tmp/luma-subtitle-req-${std.sys.Process.pid()}.json"
+        let tmp_req = "${temp_dir()}/luma-subtitle-req-${std.sys.Process.pid()}.json"
         std.sys.Fs.write_atomic(tmp_req, std.bytes.of_str(body_json).view_of()) catch {
             e => fail TranslateError { message: "写入临时请求体失败: $e" }
         }
@@ -39,8 +92,9 @@ pub layer CurlTransport: HttpTransport needs { std.sys.Process, std.sys.Fs } {
             std.sys.Fs.remove(tmp_req) catch { _ => () }
         }
         let args: Vec<str> = [
-            "-fsS",
+            "-sS",
             "--max-time", "180",
+            "-w", "\n%{http_code}",
             "-X", "POST",
             "-H", "Content-Type: application/json",
         ]
@@ -63,8 +117,11 @@ pub layer CurlTransport: HttpTransport needs { std.sys.Process, std.sys.Fs } {
             e => fail TranslateError { message: "启动 curl 请求翻译接口失败: $e" }
         }
         match out.status {
-            .Code(0) => out.stdout
-            _ => fail TranslateError { message: "翻译 API 请求失败: ${out.stderr.trim()}" }
+            .Code(0) => parse_curl_http_response(out.stdout)?
+            _ => {
+                let err_msg = sanitize_error_snippet(out.stderr, 240)
+                fail TranslateError { message: "翻译 API 网络请求失败: $err_msg" }
+            }
         }
     }
 }
@@ -223,7 +280,7 @@ pub fn build_chat_request_json(
     if marker.contains("deepseek") {
         extra.push(",\"thinking\":{\"type\":\"disabled\"}")
     }
-    "{\"model\":$model_json,\"temperature\":$temp,\"max_tokens\":32768,\"messages\":$msgs_json$extra}"
+    "{\"model\":$model_json,\"temperature\":$temp,\"messages\":$msgs_json$extra}"
 }
 
 pub fn strip_think_and_fences(raw: str) -> str {
@@ -340,11 +397,12 @@ pub fn translate_with_resume(
     segments: [SubtitleSegment],
     settings: Settings,
     checkpoint_path: str,
-) -> TranslationOutcome needs { HttpTransport, std.sys.Fs } {
+) -> TranslationOutcome needs { HttpTransport, std.sys.Fs, std.sys.Clock } {
     let norm = normalize_settings(settings)
     let fp = source_fingerprint(segments)
     let done = load_checkpoint(checkpoint_path, norm.target_language, fp)
     let resumed_count = done.len()
+    let warnings: Vec<str> = []
     let pending = remaining_segments(segments, done)
     if pending.is_empty() {
         return TranslationOutcome {
@@ -354,11 +412,13 @@ pub fn translate_with_resume(
             resumed_from_checkpoint: resumed_count
             completed: true
             error_message: .None
+            warnings: warnings
         }
     }
     let url = chat_completions_url(norm.base_url, norm.base_url_is_complete)
     let shards = shard_segments(pending, norm.translation_shard_size)
     let total_shards = shards.len()
+    let max_attempts = if norm.max_retries < 1 { 1 } else { norm.max_retries }
     for s_idx in 0..total_shards {
         let shard = shards[s_idx]
         let expected_ids: Vec<u64> = []
@@ -369,7 +429,7 @@ pub fn translate_with_resume(
         let attempt: u64 = 0
         let shard_ok = false
         let last_err = ""
-        while attempt < norm.max_retries && !shard_ok {
+        while attempt < max_attempts && !shard_ok {
             attempt += 1
             let resp_res: Option<str> = try { .Some(HttpTransport.post_json(url, norm.api_key, req_json)?) } catch {
                 e => {
@@ -386,9 +446,15 @@ pub fn translate_with_resume(
                 }
                 if parsed is .Some(items) {
                     merge_translations(mut done, items)
-                    save_checkpoint(checkpoint_path, norm.target_language, fp, done) catch { _ => () }
+                    save_checkpoint(checkpoint_path, norm.target_language, fp, done) catch {
+                        e => warnings.push("保存翻译断点失败 ($checkpoint_path): $e")
+                    }
                     shard_ok = true
                 }
+            }
+            if !shard_ok && attempt < max_attempts {
+                let backoff_ms: i64 = (attempt * 250).to_i64()
+                std.time.sleep(std.time.millis(backoff_ms))
             }
         }
         if !shard_ok {
@@ -399,6 +465,7 @@ pub fn translate_with_resume(
                 resumed_from_checkpoint: resumed_count
                 completed: false
                 error_message: .Some("分片 ${s_idx + 1}/$total_shards 翻译失败（已保存 ${done.len()}/${segments.len()} 条断点，可随时续翻）: $last_err")
+                warnings: warnings
             }
         }
     }
@@ -409,6 +476,7 @@ pub fn translate_with_resume(
         resumed_from_checkpoint: resumed_count
         completed: true
         error_message: .None
+        warnings: warnings
     }
 }
 

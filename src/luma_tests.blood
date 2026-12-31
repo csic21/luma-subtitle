@@ -65,7 +65,7 @@ test "settings url normalization and memfs json persistence" {
     assert chat_completions_url("https://api.openai.com/", false) == "https://api.openai.com/v1/chat/completions"
     assert chat_completions_url("http://127.0.0.1:11434/v1/", false) == "http://127.0.0.1:11434/v1/chat/completions"
     assert chat_completions_url("https://custom.example/api/chat", true) == "https://custom.example/api/chat"
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         let path = "/cfg/luma-subtitle/settings.json"
         let custom = Settings {
             base_url: "http://127.0.0.1:11434"
@@ -163,7 +163,7 @@ test "translation chunking saves checkpoint and resumes cleanly from failure" {
     let cfg = Settings { translation_shard_size: 2, max_retries: 2, target_language: "简体中文" }
     let cp_path = "/work/translation-checkpoint.json"
 
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         // Run 1: shard 1 succeeds, shard 2 fails
         provide { FailSecondShardTransport } {
             let first = translate_with_resume(segs, cfg, cp_path)
@@ -186,7 +186,7 @@ test "translation chunking saves checkpoint and resumes cleanly from failure" {
 }
 
 test "desktop ui state handles file picker import cue edit and export with Host.Memory" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, luma_desktop.Host.Memory, CompleteRemainingTransport, MockUpdateTransport } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, luma_desktop.Host.Memory, CompleteRemainingTransport, MockUpdateTransport } {
         let srt_path = "/media/demo.srt"
         let out_path = "/media/demo.ass"
         std.sys.Fs.make_dir_all("/media")?
@@ -294,7 +294,7 @@ test "mock update check download and sha256 verification flow" {
 }
 
 test "desktop ui CheckForUpdate updates state and banner" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, luma_desktop.Host.Memory, CompleteRemainingTransport, MockUpdateTransport } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, luma_desktop.Host.Memory, CompleteRemainingTransport, MockUpdateTransport } {
         let state = AppState { settings_path: "/cfg/settings.json" }
         handle_msg(mut state, Msg.CheckForUpdate)
         assert state.update_has_new
@@ -578,4 +578,126 @@ test "task_matches_filter classifies active, done, and failed tasks" {
     assert task_matches_filter(t_pend, 1) && !task_matches_filter(t_done, 1) && !task_matches_filter(t_fail, 1)
     assert task_matches_filter(t_done, 2) && !task_matches_filter(t_pend, 2)
     assert task_matches_filter(t_fail, 3) && !task_matches_filter(t_done, 3)
+}
+
+
+test "temp_dir returns non-empty directory without trailing slash" {
+    provide { std.sys.Env.Test } {
+        let dir = temp_dir()
+        assert !dir.is_empty()
+        assert dir.byte(dir.len() - 1) != '/'
+        assert dir.byte(dir.len() - 1) != '\\'
+    }
+}
+
+test "exit_status_indicates_binary_found rejects 127 and 126" {
+    assert !exit_status_indicates_binary_found(.Code(127))
+    assert !exit_status_indicates_binary_found(.Code(126))
+    assert exit_status_indicates_binary_found(.Code(0))
+    assert exit_status_indicates_binary_found(.Code(1))
+}
+
+test "gunzip_file decompresses gzip archive in pure Blood without external gzip binary" {
+    provide { std.sys.MemFs } {
+        let plain = "hello tinyasr pure blood gunzip!"
+        let compressed = std.compress.gzip.compress(std.bytes.of_str(plain).view_of())
+        std.sys.Fs.make_dir_all("/gz") catch { _ => assert false }
+        std.sys.Fs.write_atomic("/gz/test.bin.gz", compressed.view_of()) catch { _ => assert false }
+        gunzip_file("/gz/test.bin.gz", "/gz/test.bin") catch { _ => assert false }
+        let restored = std.sys.Fs.read_text("/gz/test.bin") catch { _ => "" }
+        assert restored == plain
+    }
+}
+
+test "build_chat_request_json omits hardcoded 32768 max_tokens and parse_curl_http_response surfaces HTTP errors" {
+    let segs: Vec<SubtitleSegment> = [
+        SubtitleSegment { id: 1, start_ms: 0, end_ms: 1500, text: "Hello" },
+    ]
+    let cfg = Settings { base_url: "https://api.openai.com", model: "gpt-4o-mini" }
+    let req = build_chat_request_json(cfg, segs, 1, 1)
+    assert !req.contains("max_tokens")
+    assert !req.contains("32768")
+
+    let ok_body = parse_curl_http_response("{\"choices\":[]}\n200") catch { _ => "" }
+    assert ok_body == "{\"choices\":[]}"
+
+    let err_msg = try {
+        let _ = parse_curl_http_response("{\"error\":{\"message\":\"Invalid API key\"}}\n401")?
+        ""
+    } catch {
+        e => e.message
+    }
+    assert err_msg.contains("HTTP 401")
+    assert err_msg.contains("Invalid API key")
+}
+
+test "safe_export_path never overwrites imported srt source file" {
+    let imported = safe_export_path("/videos/movie.srt", "srt", "/videos", "srt")
+    assert imported == "/videos/movie.luma.srt"
+    assert imported != "/videos/movie.srt"
+
+    let video_out = safe_export_path("/videos/movie.mp4", "video", "/videos", "srt")
+    assert video_out == "/videos/movie.srt"
+}
+
+test "tinyasr_bin_search_candidates_with_exe checks self_exe_dir first" {
+    let cands = tinyasr_bin_search_candidates_with_exe(
+        "tinyasr-cli",
+        .Some("/opt/Luma Subtitle.app/Contents/MacOS"),
+        "/Users/demo",
+        "/Users/demo/.config/luma-subtitle",
+    )
+    assert !cands.is_empty()
+    assert cands[0].contains("/opt/Luma Subtitle.app/Contents/MacOS")
+    assert cands[0].contains("tinyasr-cli")
+}
+
+test "task queue persistence round-trips tasks cues translations and resets in-flight status" {
+    provide { std.sys.MemFs } {
+        let tasks: Vec<MediaTask> = [
+            MediaTask {
+                id: 3
+                media_path: "/media/ep1.mp4"
+                source_kind: "video"
+                output_dir: "/out"
+                work_dir: "/media/.luma-work-3"
+                status: .Done
+                segments: [
+                    SubtitleSegment { id: 1, start_ms: 1000, end_ms: 3500, text: "Hello world" },
+                    SubtitleSegment { id: 2, start_ms: 4000, end_ms: 6000, text: "Second line" },
+                ]
+                translations: [
+                    TranslatedSegment { id: 1, text: "你好世界" },
+                ]
+                exported_path: "/out/ep1.srt"
+                progress: 1.0
+                last_message: "已导出: ep1.srt"
+            }
+            MediaTask {
+                id: 4
+                media_path: "/media/ep2.mp4"
+                source_kind: "video"
+                output_dir: ""
+                work_dir: "/media/.luma-work-4"
+                status: .Translating
+                progress: 0.4
+                last_message: "翻译中"
+            }
+        ]
+        save_task_queue("/cfg/tasks.json", tasks, 5, 1) catch { _ => assert false }
+        let (loaded, next_id, sel) = load_task_queue("/cfg/tasks.json")
+        assert loaded.len() == 2
+        assert next_id == 5
+        assert sel == 1
+        assert loaded[0].id == 3
+        assert loaded[0].media_path == "/media/ep1.mp4"
+        assert loaded[0].exported_path == "/out/ep1.srt"
+        assert loaded[0].segments.len() == 2
+        assert loaded[0].translations.len() == 1
+        assert loaded[0].translations[0].text == "你好世界"
+        assert loaded[0].status == .Done
+        // In-flight .Translating must be reset to .Pending after restart
+        assert loaded[1].id == 4
+        assert loaded[1].status == .Pending
+    }
 }

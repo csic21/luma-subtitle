@@ -64,7 +64,7 @@ fn print_help() needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(text) catch { _ => () }
 }
 
-fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, HttpTransport, UpdateTransport } {
+fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, HttpTransport, UpdateTransport } {
     let cmd = args[0]
     match cmd {
         "help" | "-h" | "--help" => {

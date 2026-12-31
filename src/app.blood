@@ -59,6 +59,7 @@ pub struct MediaTask {
     pub selected: bool = false
     pub segments: Vec<SubtitleSegment> = []
     pub translations: Vec<TranslatedSegment> = []
+    pub exported_path: str = ""
     pub progress: f32 = 0.0
     pub last_message: str = ""
 }
@@ -67,6 +68,7 @@ pub struct AppState {
     pub active_tab: u64 = 0
     pub settings: Settings = default_settings()
     pub settings_path: str = ""
+    pub tasks_path: str = ""
     pub tasks: Vec<MediaTask> = []
     pub selected_task: u64 = 0
     pub selected_cue: u64 = 0
@@ -84,7 +86,7 @@ pub struct AppState {
     pub installed_tinyasr_ids: Vec<str> = []
     pub windows_x64_resolved: str = ""
     pub prefer_cuda_release: bool = true
-    pub update_status: str = "当前版本 v2.1.3（点击检查更新）"
+    pub update_status: str = "当前版本 v2.1.4（点击检查更新）"
     pub update_notes: str = ""
     pub update_release_url: str = RELEASES_PAGE_URL
     pub update_asset: Option<UpdateAsset> = .None
@@ -142,6 +144,7 @@ pub enum Msg {
     RunTaskFull(u64)
     RunTaskTranscribe(u64)
     RunTaskTranslateResume(u64)
+    ClearTaskCheckpoint(u64)
     ImportSubtitleFile
     ExportSubtitles
     SelectCue(u64)
@@ -289,7 +292,7 @@ pub fn sync_settings_from_fields(mut state: AppState) {
     })
 }
 
-pub fn tinyasr_status_summary(configured_bin: str, configured_dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+pub fn tinyasr_status_summary(configured_bin: str, configured_dir: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let resolved = resolve_tinyasr_bin(configured_bin)
     let bin_found = std.sys.Fs.exists(resolved) catch { _ => false }
     let dir = if configured_dir.trim().is_empty() { default_tinyasr_model_dir() } else { configured_dir.trim().clone() }
@@ -337,21 +340,33 @@ fn refresh_env_state(mut state: AppState) needs { std.sys.Env, std.sys.Fs, std.s
 
 pub fn init_app_state() -> AppState needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let path = settings_file_path()
+    let t_path = tasks_file_path()
     let loaded = load_settings(path)
+    let (loaded_tasks, next_id, sel_task) = load_task_queue(t_path)
+    let restored_count = loaded_tasks.len()
     let ta_status = tinyasr_status_summary(loaded.tinyasr_bin_path, loaded.tinyasr_model_dir)
     let env_rep = check_environment_status(loaded)
     let w_ids = collect_installed_whisper_ids(loaded)
     let ta_ids = collect_installed_tinyasr_ids(loaded)
+    let init_logs: Vec<str> = ["[init] Luma Subtitle v$APP_VERSION 已启动，配置路径: $path"]
+    if restored_count > 0 {
+        init_logs.push("[queue] 已从本地恢复 $restored_count 个历史任务")
+    }
     let state = AppState {
         settings: loaded
         settings_path: path.clone()
+        tasks_path: t_path
+        tasks: loaded_tasks
+        selected_task: sel_task
+        next_task_id: next_id
         tinyasr_bin_status: ta_status
         env_report: env_rep
         installed_whisper_ids: w_ids
         installed_tinyasr_ids: ta_ids
-        logs: ["[init] Luma Subtitle v$APP_VERSION 已启动，配置路径: $path"]
+        logs: init_logs
     }
     sync_fields_from_settings(mut state)
+    sync_cue_editor(mut state)
     state
 }
 
@@ -394,10 +409,71 @@ fn effective_output_dir(task: MediaTask, settings: Settings) -> str {
     }
 }
 
+fn persist_tasks(mut state: AppState) needs { std.sys.Fs } {
+    if state.tasks_path.trim().is_empty() {
+        return
+    }
+    save_task_queue(state.tasks_path, state.tasks, state.next_task_id, state.selected_task) catch {
+        e => push_log(mut state, "[warn] 保存任务队列失败: $e")
+    }
+}
+
+fn persist_settings_quiet(mut state: AppState) needs { std.sys.Fs } {
+    if state.settings_path.trim().is_empty() {
+        return
+    }
+    save_settings(state.settings_path, state.settings) catch {
+        e => push_log(mut state, "[warn] 自动保存设置失败: $e")
+    }
+}
+
+fn normalize_path_cmp(p: str) -> str {
+    let s = strip_trailing_slashes(p.trim())
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' {
+            out.push("/")
+        } else {
+            out.push(s[i..(i + 1)])
+        }
+    }
+    if std.os.target() is .Windows {
+        out.lower()
+    } else {
+        out
+    }
+}
+
+pub fn safe_export_default_name(media_path: str, source_kind: str, ext: str) -> str {
+    if source_kind == "srt" {
+        "${stem_name(media_path)}.luma.$ext"
+    } else {
+        "${stem_name(media_path)}.$ext"
+    }
+}
+
+pub fn safe_export_path(media_path: str, source_kind: str, out_dir: str, ext: str) -> str {
+    let base_dir = strip_trailing_slashes(out_dir)
+    let candidate = "$base_dir/${stem_name(media_path)}.$ext"
+    if source_kind == "srt" || normalize_path_cmp(candidate) == normalize_path_cmp(media_path) {
+        return "$base_dir/${stem_name(media_path)}.luma.$ext"
+    }
+    candidate
+}
+
 pub fn add_task(mut state: AppState, media_path: str) {
     let trimmed = media_path.trim()
     if trimmed.is_empty() {
         return
+    }
+    let want_cmp = normalize_path_cmp(trimmed)
+    for i in 0..state.tasks.len() {
+        if normalize_path_cmp(state.tasks[i].media_path) == want_cmp {
+            state.selected_task = i
+            push_log(mut state, "[queue] 任务已在队列中: ${base_name(trimmed)}")
+            return
+        }
     }
     let id = state.next_task_id
     state.next_task_id += 1
@@ -415,6 +491,125 @@ pub fn add_task(mut state: AppState, media_path: str) {
     })
     state.selected_task = state.tasks.len() - 1
     push_log(mut state, "[queue] 添加任务 #$id: ${base_name(trimmed)}")
+}
+
+fn import_subtitle_path(mut state: AppState, p: str) needs { std.sys.Fs } {
+    let trimmed = p.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(trimmed)?) } catch {
+        std.sys.IoError { .. } => { push_log(mut state, "[error] 读取字幕文件失败: $trimmed"); .None }
+        std.Malformed { .. } => { push_log(mut state, "[error] 字幕文件不是有效 UTF-8: $trimmed"); .None }
+    }
+    let .Some(raw) = text_opt else { return }
+    let lower = trimmed.lower()
+    let segs_opt: Option<Vec<SubtitleSegment>> = try {
+        if lower.ends_with(".vtt") {
+            .Some(parse_vtt(raw)?)
+        } else if lower.ends_with(".json") {
+            .Some(parse_whisper_json(raw)?)
+        } else {
+            .Some(parse_srt(raw)?)
+        }
+    } catch {
+        e => { push_log(mut state, "[error] ${e.message}"); .None }
+    }
+    let .Some(segs) = segs_opt else { return }
+    add_task(mut state, trimmed)
+    let target_idx = state.selected_task
+    let count = segs.len()
+    state.tasks[target_idx].source_kind = "srt"
+    state.tasks[target_idx].segments = segs
+    state.tasks[target_idx].translations = []
+    state.tasks[target_idx].exported_path = ""
+    state.tasks[target_idx].progress = 0.5
+    state.tasks[target_idx].last_message = "已导入 $count 条字幕"
+    state.selected_cue = 0
+    sync_cue_editor(mut state)
+    persist_tasks(mut state)
+    push_log(mut state, "[import] 已导入 $count 条字幕: ${base_name(trimmed)}")
+}
+
+fn remove_translation_id(mut list: Vec<TranslatedSegment>, target_id: u64) {
+    let kept: Vec<TranslatedSegment> = []
+    for i in 0..list.len() {
+        if list[i].id != target_id {
+            kept.push(list[i].clone())
+        }
+    }
+    list = kept
+}
+
+fn commit_cue_edit(mut state: AppState, explicit: bool) -> bool needs { std.sys.Fs } {
+    if state.selected_task >= state.tasks.len() {
+        return true
+    }
+    let segs_len = state.tasks[state.selected_task].segments.len()
+    if state.selected_cue >= segs_len {
+        return true
+    }
+    let seg = state.tasks[state.selected_task].segments[state.selected_cue].clone()
+    let cue_id = seg.id
+    let old_tr = find_translation(state.tasks[state.selected_task].translations, cue_id) ?? ""
+    let old_start_str = format_srt_time(seg.start_ms)
+    let old_end_str = format_srt_time(seg.end_ms)
+
+    let raw_start = state.cue_start_field.value.trim()
+    let raw_end = state.cue_end_field.value.trim()
+    let time_edited = raw_start != old_start_str || raw_end != old_end_str
+    let changed = false
+
+    if time_edited {
+        let start_opt = parse_timestamp_ms(raw_start)
+        let end_opt = parse_timestamp_ms(raw_end)
+        match (start_opt, end_opt) {
+            (.Some(s_ms), .Some(e_ms)) => {
+                if e_ms >= s_ms {
+                    if s_ms != seg.start_ms || e_ms != seg.end_ms {
+                        state.tasks[state.selected_task].segments[state.selected_cue].start_ms = s_ms
+                        state.tasks[state.selected_task].segments[state.selected_cue].end_ms = e_ms
+                        changed = true
+                    }
+                } else {
+                    push_log(mut state, "[warn] 结束时间不能早于开始时间（$raw_start -> $raw_end），已保留原时间轴")
+                    if explicit { return false }
+                }
+            }
+            _ => {
+                push_log(mut state, "[warn] 时间码格式无效（需为 HH:MM:SS,mmm），已保留原时间轴")
+                if explicit { return false }
+            }
+        }
+    }
+
+    let new_src = normalize_subtitle_text(state.cue_source_field.value)
+    if !new_src.is_empty() && new_src != seg.text {
+        state.tasks[state.selected_task].segments[state.selected_cue].text = new_src
+        changed = true
+    }
+
+    let new_tr = normalize_subtitle_text(state.cue_edit_field.value)
+    if new_tr != old_tr {
+        if new_tr.is_empty() {
+            remove_translation_id(mut state.tasks[state.selected_task].translations, cue_id)
+        } else {
+            let updated: Vec<TranslatedSegment> = [TranslatedSegment { id: cue_id, text: new_tr }]
+            merge_translations(mut state.tasks[state.selected_task].translations, updated)
+        }
+        changed = true
+    }
+
+    if changed {
+        persist_tasks(mut state)
+        if explicit {
+            sync_cue_editor(mut state)
+            push_log(mut state, "[edit] 已更新字幕 #$cue_id（时间轴/原文/译文）")
+        }
+    } else if explicit {
+        push_log(mut state, "[edit] 字幕 #$cue_id 未发生修改")
+    }
+    true
 }
 
 fn sync_cue_editor(mut state: AppState) {
@@ -451,7 +646,7 @@ fn export_task_to_dir(mut state: AppState, idx: u64) -> bool needs { std.sys.Fs 
     let ext = export_format_ext(fmt)
     let out_dir = effective_output_dir(task, state.settings)
     std.sys.Fs.make_dir_all(out_dir) catch { _ => () }
-    let out_path = "${strip_trailing_slashes(out_dir)}/${stem_name(task.media_path)}.$ext"
+    let out_path = safe_export_path(task.media_path, task.source_kind, out_dir, ext)
     let rendered = render_subtitles(task.segments, task.translations, fmt, mode)
     std.sys.Fs.write_atomic(out_path, std.bytes.of_str(rendered).view_of()) catch {
         e => {
@@ -460,7 +655,9 @@ fn export_task_to_dir(mut state: AppState, idx: u64) -> bool needs { std.sys.Fs 
         }
     }
     state.last_export_path = out_path.clone()
+    state.tasks[idx].exported_path = out_path.clone()
     state.tasks[idx].last_message = "已导出: ${base_name(out_path)}"
+    persist_tasks(mut state)
     push_log(mut state, "[export] 已导出至: $out_path")
     true
 }
@@ -510,17 +707,21 @@ fn run_transcribe_for_task(mut state: AppState, idx: u64) -> bool needs { std.sy
     let .Some(segs) = segs_opt else { return false }
     let count = segs.len()
     state.tasks[idx].segments = segs
+    state.tasks[idx].translations = []
+    state.tasks[idx].exported_path = ""
+    std.sys.Fs.remove("$work_dir/translation-checkpoint.json") catch { _ => () }
     state.tasks[idx].progress = 0.65
     state.tasks[idx].status = .Done
     state.tasks[idx].last_message = "转写完成，共 $count 条字幕"
     state.selected_task = idx
     state.selected_cue = 0
     sync_cue_editor(mut state)
+    persist_tasks(mut state)
     push_log(mut state, "[$eng_label] 转写完成，共 $count 条字幕")
     true
 }
 
-fn run_translate_for_task(mut state: AppState, idx: u64) needs { HttpTransport, std.sys.Fs } {
+fn run_translate_for_task(mut state: AppState, idx: u64) needs { HttpTransport, std.sys.Fs, std.sys.Clock } {
     if idx >= state.tasks.len() {
         return
     }
@@ -533,6 +734,9 @@ fn run_translate_for_task(mut state: AppState, idx: u64) needs { HttpTransport, 
     let cp_path = "${state.tasks[idx].work_dir}/translation-checkpoint.json"
     push_log(mut state, "[translate] 开始翻译 / 续翻（分片大小 ${state.settings.translation_shard_size}）...")
     let outcome = translate_with_resume(state.tasks[idx].segments, state.settings, cp_path)
+    for w_i in 0..outcome.warnings.len() {
+        push_log(mut state, "[warn] ${outcome.warnings[w_i]}")
+    }
     state.tasks[idx].translations = outcome.translations
     let ratio = if outcome.total_segments == 0 { 1.0 } else { outcome.completed_segments.to_f32() / outcome.total_segments.to_f32() }
     state.tasks[idx].progress = ratio
@@ -551,6 +755,7 @@ fn run_translate_for_task(mut state: AppState, idx: u64) needs { HttpTransport, 
     }
     state.selected_task = idx
     sync_cue_editor(mut state)
+    persist_tasks(mut state)
 }
 
 fn count_selected_tasks(tasks: [MediaTask]) -> u64 {
@@ -571,9 +776,12 @@ fn count_translated_cues(task: MediaTask) -> u64 {
     n
 }
 
-pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host, std.sys.Env, std.sys.Process, std.sys.Fs, HttpTransport, UpdateTransport } {
+pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, HttpTransport, UpdateTransport } {
     match move msg {
         Msg.SwitchTab(tab) => {
+            if state.active_tab == 1 && tab != 1 {
+                let _ = commit_cue_edit(mut state, false)
+            }
             state.active_tab = tab
             if tab == 1 {
                 sync_cue_editor(mut state)
@@ -598,6 +806,7 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             }
             if picked is .Some(paths) {
                 for i in 0..paths.len() { add_task(mut state, paths[i]) }
+                persist_tasks(mut state)
             }
         }
         Msg.PickVideoFiles => {
@@ -611,6 +820,7 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             }
             if picked is .Some(paths) {
                 for i in 0..paths.len() { add_task(mut state, paths[i]) }
+                persist_tasks(mut state)
             }
         }
         Msg.PickAudioFiles => {
@@ -624,6 +834,7 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             }
             if picked is .Some(paths) {
                 for i in 0..paths.len() { add_task(mut state, paths[i]) }
+                persist_tasks(mut state)
             }
         }
         Msg.PickOutputDir => {
@@ -648,23 +859,34 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             push_log(mut state, "[queue] 已重置为默认输出到素材所在目录")
         }
         Msg.AddManualMedia => {
-            let p = state.manual_media_field.value.clone()
-            add_task(mut state, p)
+            let p = state.manual_media_field.value.trim().clone()
+            if !p.is_empty() {
+                if detect_source_kind(p) == "srt" {
+                    import_subtitle_path(mut state, p)
+                } else {
+                    add_task(mut state, p)
+                    persist_tasks(mut state)
+                }
+            }
             state.manual_media_field.set("")
         }
         Msg.SelectTask(idx) => {
             if idx < state.tasks.len() {
+                let _ = commit_cue_edit(mut state, false)
                 state.selected_task = idx
                 state.selected_cue = 0
                 sync_cue_editor(mut state)
+                persist_tasks(mut state)
             }
         }
         Msg.OpenTaskDetail(idx) => {
             if idx < state.tasks.len() {
+                let _ = commit_cue_edit(mut state, false)
                 state.selected_task = idx
                 state.selected_cue = 0
                 state.active_tab = 1
                 sync_cue_editor(mut state)
+                persist_tasks(mut state)
             }
         }
         Msg.ToggleTaskSelect(idx) => {
@@ -689,6 +911,8 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
                 if state.selected_task >= state.tasks.len() && !state.tasks.is_empty() {
                     state.selected_task = state.tasks.len() - 1
                 }
+                sync_cue_editor(mut state)
+                persist_tasks(mut state)
             }
         }
         Msg.ClearCompleted => {
@@ -698,6 +922,8 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             }
             state.tasks = kept
             state.selected_task = 0
+            sync_cue_editor(mut state)
+            persist_tasks(mut state)
             push_log(mut state, "[queue] 已清理已完成任务")
         }
         Msg.RevealTaskDir(idx) => {
@@ -747,6 +973,7 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             if ran == 0 { push_log(mut state, "[queue] 请先勾选需要翻译的任务") }
         }
         Msg.BatchExport => {
+            let _ = commit_cue_edit(mut state, false)
             let exported: u64 = 0
             for i in 0..state.tasks.len() {
                 if state.tasks[i].selected && export_task_to_dir(mut state, i) {
@@ -766,6 +993,8 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             }
             state.tasks = kept
             state.selected_task = 0
+            sync_cue_editor(mut state)
+            persist_tasks(mut state)
             push_log(mut state, "[queue] 已移除所选任务")
         }
         Msg.RunTaskFull(idx) => {
@@ -774,13 +1003,27 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             }
         }
         Msg.RunTaskTranscribe(idx) => {
-            let ok = run_transcribe_for_task(mut state, idx)
-            if ok && state.settings.auto_start_next {
-                run_translate_for_task(mut state, idx)
-            }
+            let _ = run_transcribe_for_task(mut state, idx)
         }
         Msg.RunTaskTranslateResume(idx) => {
+            let _ = commit_cue_edit(mut state, false)
             run_translate_for_task(mut state, idx)
+        }
+        Msg.ClearTaskCheckpoint(idx) => {
+            if idx < state.tasks.len() {
+                let cp_path = "${state.tasks[idx].work_dir}/translation-checkpoint.json"
+                std.sys.Fs.remove(cp_path) catch { _ => () }
+                state.tasks[idx].translations = []
+                state.tasks[idx].exported_path = ""
+                if !state.tasks[idx].segments.is_empty() {
+                    state.tasks[idx].status = .Pending
+                    state.tasks[idx].progress = 0.5
+                }
+                state.tasks[idx].last_message = "已清除续翻缓存，可重新翻译"
+                sync_cue_editor(mut state)
+                persist_tasks(mut state)
+                push_log(mut state, "[resume] 已清除任务 #${state.tasks[idx].id} 的续翻缓存与译文")
+            }
         }
         Msg.ImportSubtitleFile => {
             let opts = luma_desktop.OpenFileOptions {
@@ -790,41 +1033,11 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             }
             let picked = luma_desktop.open_files(opts) catch { _ => .None }
             if picked is .Some(paths) && !paths.is_empty() {
-                let p = paths[0]
-                let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(p)?) } catch {
-                    std.sys.IoError { .. } => { push_log(mut state, "[error] 读取字幕文件失败: $p"); .None }
-                    std.Malformed { .. } => { push_log(mut state, "[error] 字幕文件不是有效 UTF-8: $p"); .None }
-                }
-                if text_opt is .Some(raw) {
-                    let lower = p.lower()
-                    let segs_opt: Option<Vec<SubtitleSegment>> = try {
-                        if lower.ends_with(".vtt") {
-                            .Some(parse_vtt(raw)?)
-                        } else if lower.ends_with(".json") {
-                            .Some(parse_whisper_json(raw)?)
-                        } else {
-                            .Some(parse_srt(raw)?)
-                        }
-                    } catch {
-                        e => { push_log(mut state, "[error] ${e.message}"); .None }
-                    }
-                    if segs_opt is .Some(segs) {
-                        add_task(mut state, p)
-                        let last = state.tasks.len() - 1
-                        let count = segs.len()
-                        state.tasks[last].source_kind = "srt"
-                        state.tasks[last].segments = segs
-                        state.tasks[last].progress = 0.5
-                        state.tasks[last].last_message = "已导入 $count 条字幕"
-                        state.selected_task = last
-                        state.selected_cue = 0
-                        sync_cue_editor(mut state)
-                        push_log(mut state, "[import] 已导入 $count 条字幕: ${base_name(p)}")
-                    }
-                }
+                import_subtitle_path(mut state, paths[0])
             }
         }
         Msg.ExportSubtitles => {
+            let _ = commit_cue_edit(mut state, false)
             if state.selected_task >= state.tasks.len() || state.tasks[state.selected_task].segments.is_empty() {
                 push_log(mut state, "[warn] 没有可导出的字幕内容")
                 return
@@ -833,7 +1046,7 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             let mode = bilingual_mode_from_str(state.settings.bilingual_mode)
             let ext = export_format_ext(fmt)
             let task = state.tasks[state.selected_task]
-            let def_name = "${stem_name(task.media_path)}.$ext"
+            let def_name = safe_export_default_name(task.media_path, task.source_kind, ext)
             let opts = luma_desktop.SaveFileOptions {
                 title: .Some("导出字幕")
                 default_name: .Some(def_name)
@@ -846,15 +1059,20 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
                     e => { push_log(mut state, "[error] 导出字幕失败: $e"); return }
                 }
                 state.last_export_path = path.clone()
+                state.tasks[state.selected_task].exported_path = path.clone()
+                state.tasks[state.selected_task].last_message = "已导出: ${base_name(path)}"
+                persist_tasks(mut state)
                 push_log(mut state, "[export] 已导出 ${ext.upper()} 字幕至: $path")
             }
         }
         Msg.SelectCue(idx) => {
+            let _ = commit_cue_edit(mut state, false)
             state.selected_cue = idx
             sync_cue_editor(mut state)
         }
         Msg.PrevCue => {
             if state.selected_cue > 0 {
+                let _ = commit_cue_edit(mut state, false)
                 state.selected_cue -= 1
                 sync_cue_editor(mut state)
             }
@@ -863,42 +1081,18 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             if state.selected_task < state.tasks.len() {
                 let len = state.tasks[state.selected_task].segments.len()
                 if state.selected_cue + 1 < len {
+                    let _ = commit_cue_edit(mut state, false)
                     state.selected_cue += 1
                     sync_cue_editor(mut state)
                 }
             }
         }
         Msg.ApplyCueEdit => {
-            if state.selected_task < state.tasks.len() {
-                let segs_len = state.tasks[state.selected_task].segments.len()
-                if state.selected_cue < segs_len {
-                    let cue_id = state.tasks[state.selected_task].segments[state.selected_cue].id
-                    let start_opt = parse_timestamp_ms(state.cue_start_field.value)
-                    let end_opt = parse_timestamp_ms(state.cue_end_field.value)
-                    if start_opt is .Some(s_ms) && end_opt is .Some(e_ms) {
-                        if e_ms >= s_ms {
-                            state.tasks[state.selected_task].segments[state.selected_cue].start_ms = s_ms
-                            state.tasks[state.selected_task].segments[state.selected_cue].end_ms = e_ms
-                        } else {
-                            push_log(mut state, "[warn] 结束时间不能早于开始时间，已保留原时间轴")
-                        }
-                    }
-                    let new_src = normalize_subtitle_text(state.cue_source_field.value)
-                    if !new_src.is_empty() {
-                        state.tasks[state.selected_task].segments[state.selected_cue].text = new_src
-                    }
-                    let new_tr = normalize_subtitle_text(state.cue_edit_field.value)
-                    if !new_tr.is_empty() {
-                        let updated: Vec<TranslatedSegment> = [TranslatedSegment { id: cue_id, text: new_tr }]
-                        merge_translations(mut state.tasks[state.selected_task].translations, updated)
-                    }
-                    sync_cue_editor(mut state)
-                    push_log(mut state, "[edit] 已更新字幕 #$cue_id（时间轴/原文/译文）")
-                }
-            }
+            let _ = commit_cue_edit(mut state, true)
         }
         Msg.AddCue => {
             if state.selected_task < state.tasks.len() {
+                let _ = commit_cue_edit(mut state, false)
                 let segs = state.tasks[state.selected_task].segments
                 let next_id: u64 = if segs.is_empty() { 1 } else { segs[segs.len() - 1].id + 1 }
                 let start_ms: u64 = if segs.is_empty() { 0 } else { segs[segs.len() - 1].end_ms + 200 }
@@ -911,6 +1105,7 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
                 })
                 state.selected_cue = state.tasks[state.selected_task].segments.len() - 1
                 sync_cue_editor(mut state)
+                persist_tasks(mut state)
                 push_log(mut state, "[edit] 已新增字幕条目 #$next_id")
             }
         }
@@ -924,10 +1119,12 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
                         if i != state.selected_cue { next_segs.push(segs[i].clone()) }
                     }
                     state.tasks[state.selected_task].segments = next_segs
+                    remove_translation_id(mut state.tasks[state.selected_task].translations, drop_id)
                     if state.selected_cue >= state.tasks[state.selected_task].segments.len() && !state.tasks[state.selected_task].segments.is_empty() {
                         state.selected_cue = state.tasks[state.selected_task].segments.len() - 1
                     }
                     sync_cue_editor(mut state)
+                    persist_tasks(mut state)
                     push_log(mut state, "[edit] 已删除字幕条目 #$drop_id")
                 }
             }
@@ -941,6 +1138,7 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
                 2 => "ass"
                 _ => "srt"
             }
+            persist_settings_quiet(mut state)
         }
         Msg.SetBilingualMode(choice) => {
             state.settings.bilingual_mode = match choice {
@@ -949,21 +1147,31 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
                 3 => "bilingual_source_first"
                 _ => "translated_only"
             }
+            persist_settings_quiet(mut state)
         }
         Msg.SetAsrEngine(idx) => {
             state.settings.asr_engine = if idx == 1 { "tinyasr" } else { "whisper" }
+            persist_settings_quiet(mut state)
             push_log(mut state, "[settings] 已切换本地转写引擎: ${state.settings.asr_engine}")
         }
         Msg.SetTargetLangPreset(lang) => {
             state.settings.target_language = lang.clone()
             state.target_lang_field.set(lang)
+            persist_settings_quiet(mut state)
         }
         Msg.SetWhisperLangPreset(lang) => {
             state.settings.whisper_language = lang.clone()
             state.whisper_lang_field.set(lang)
+            persist_settings_quiet(mut state)
         }
-        Msg.ToggleVad => { state.settings.enable_vad = !state.settings.enable_vad }
-        Msg.ToggleBaseUrlComplete => { state.settings.base_url_is_complete = !state.settings.base_url_is_complete }
+        Msg.ToggleVad => {
+            state.settings.enable_vad = !state.settings.enable_vad
+            persist_settings_quiet(mut state)
+        }
+        Msg.ToggleBaseUrlComplete => {
+            state.settings.base_url_is_complete = !state.settings.base_url_is_complete
+            persist_settings_quiet(mut state)
+        }
         Msg.TogglePreferCuda => { state.prefer_cuda_release = !state.prefer_cuda_release }
         Msg.SaveSettings => {
             sync_settings_from_fields(mut state)
@@ -996,7 +1204,9 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
                         state.settings.whisper_model_path = dest.clone()
                         state.whisper_model_field.set(dest.clone())
                     }
-                    push_log(mut state, "[download] 模型已下载并绑定: $dest")
+                    persist_settings_quiet(mut state)
+                    refresh_env_state(mut state)
+                    push_log(mut state, "[download] 模型已原子下载并绑定: $dest")
                 }
             }
         }
@@ -1021,8 +1231,9 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             if installed_opt is .Some(installed) {
                 state.settings.tinyasr_model_dir = dir.clone()
                 state.tinyasr_model_dir_field.set(dir.clone())
+                persist_settings_quiet(mut state)
                 refresh_env_state(mut state)
-                push_log(mut state, "[tinyasr] 模型已下载并通过 SHA-256 校验: $installed")
+                push_log(mut state, "[tinyasr] 模型已就绪并通过 SHA-256 校验: $installed")
             }
         }
         Msg.ResolveWindowsWhisper => {
@@ -1107,14 +1318,17 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
         }
         Msg.ShiftCueTimestamps(delta_ms) => {
             if state.selected_task < state.tasks.len() && !state.tasks[state.selected_task].segments.is_empty() {
+                let _ = commit_cue_edit(mut state, false)
                 let shifted = shift_segments_ms(state.tasks[state.selected_task].segments, delta_ms)
                 state.tasks[state.selected_task].segments = shifted
                 sync_cue_editor(mut state)
+                persist_tasks(mut state)
                 push_log(mut state, "[edit] 已将全部字幕时间轴整体偏移 ${delta_ms}ms")
             }
         }
         Msg.JumpNextUntranslated => {
             if state.selected_task < state.tasks.len() {
+                let _ = commit_cue_edit(mut state, false)
                 let task = state.tasks[state.selected_task]
                 if next_untranslated_index(task.segments, task.translations, state.selected_cue) is .Some(next_idx) {
                     state.selected_cue = next_idx
@@ -1133,13 +1347,23 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
         }
         Msg.ApplyProviderPreset(pid) => {
             if find_provider_preset(pid) is .Some(preset) {
+                let switching = strip_trailing_slashes(state.settings.base_url.trim().lower()) != strip_trailing_slashes(preset.base_url.trim().lower())
                 state.settings.base_url = preset.base_url.clone()
                 state.settings.base_url_is_complete = preset.is_complete
                 state.settings.model = preset.model.clone()
                 state.base_url_field.set(preset.base_url.clone())
                 state.model_field.set(preset.model.clone())
+                if switching {
+                    state.settings.api_key = ""
+                    state.api_key_field.set("")
+                }
                 state.api_test_status = ""
-                push_log(mut state, "[settings] 已套用预设: ${preset.name} (${preset.model})")
+                persist_settings_quiet(mut state)
+                if switching {
+                    push_log(mut state, "[settings] 已切换预设为 ${preset.name} (${preset.model})，并已清空原服务商 API Key")
+                } else {
+                    push_log(mut state, "[settings] 已套用预设: ${preset.name} (${preset.model})")
+                }
             }
         }
         Msg.TestApiConnection => {
@@ -1174,6 +1398,7 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             if picked is .Some(paths) && !paths.is_empty() {
                 state.settings.whisper_model_path = paths[0].trim().clone()
                 state.whisper_model_field.set(state.settings.whisper_model_path.clone())
+                persist_settings_quiet(mut state)
                 refresh_env_state(mut state)
                 push_log(mut state, "[settings] 已选择 Whisper 模型: ${state.settings.whisper_model_path}")
             }
@@ -1189,6 +1414,7 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             if picked is .Some(paths) && !paths.is_empty() {
                 state.settings.tinyasr_model_dir = paths[0].trim().clone()
                 state.tinyasr_model_dir_field.set(state.settings.tinyasr_model_dir.clone())
+                persist_settings_quiet(mut state)
                 refresh_env_state(mut state)
                 push_log(mut state, "[settings] 已选择 TinyASR 模型目录: ${state.settings.tinyasr_model_dir}")
             }
@@ -1618,7 +1844,7 @@ fn draw_subtitles_tab(state: AppState, mut v: ui.View<Msg>, pal: LumaPalette, lo
     let step1_done = true
     let step2_done = seg_cnt > 0
     let step3_done = seg_cnt > 0 && tr_cnt >= seg_cnt
-    let step4_done = task.status == .Done && step3_done
+    let step4_done = !task.exported_path.trim().is_empty()
     let flow_cols: [ui.GridTrack; 4] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]
     v.grid("flow-strip", ui.Box { w: .Fill, gap: 8.0 }, flow_cols) { mut v =>
         draw_flow_step(mut v, "fl-1", "1", tr(loc, "素材导入", "Import"), step1_done, false, pal)
@@ -1640,6 +1866,7 @@ fn draw_subtitles_tab(state: AppState, mut v: ui.View<Msg>, pal: LumaPalette, lo
             v.row("td-acts", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                 luma_btn_secondary(mut v, "td-asr", tr(loc, "转写", "Transcribe"), pal, Msg.RunTaskTranscribe(state.selected_task))
                 luma_btn_secondary(mut v, "td-tr", tr(loc, "翻译/续翻", "Translate"), pal, Msg.RunTaskTranslateResume(state.selected_task))
+                luma_btn_pill(mut v, "td-clr-cp", tr(loc, "清除续翻缓存", "Clear Cache"), false, pal, Msg.ClearTaskCheckpoint(state.selected_task))
                 luma_btn_pill(mut v, "td-dir", tr(loc, "打开目录", "Reveal"), false, pal, Msg.RevealTaskDir(state.selected_task))
             }
         }
@@ -1773,7 +2000,7 @@ fn draw_settings_tab(state: AppState, mut v: ui.View<Msg>, pal: LumaPalette, loc
                 luma_field(mut v, "f-ta-dir", tr(loc, "TinyASR 模型目录（留空使用默认目录）", "TinyASR Model Directory (blank = default)"), state.tinyasr_model_dir_field, pal) { move ch => Msg.EditTinyAsrModelDir(ch) }
                 luma_btn_secondary(mut v, "btn-pick-tadir", tr(loc, "浏览...", "Browse..."), pal, Msg.PickTinyAsrModelDir)
             }
-            luma_field(mut v, "f-ta-lang", tr(loc, "TinyASR 识别语言 (en / ru / es / fr / de / it / uk)", "TinyASR Language (en / ru / es / fr / de / it / uk)"), state.tinyasr_lang_field, pal) { move ch => Msg.EditTinyAsrLang(ch) }
+            luma_field(mut v, "f-ta-lang", tr(loc, "TinyASR 识别语言 (zh / en / ja / ko / yue / es / fr / de / it / pt)", "TinyASR Language (zh / en / ja / ko / yue / es / fr / de / it / pt)"), state.tinyasr_lang_field, pal) { move ch => Msg.EditTinyAsrLang(ch) }
             v.row("ta-check-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 luma_btn_secondary(mut v, "btn-check-ta", tr(loc, "检测 TinyASR 环境", "Check TinyASR"), pal, Msg.CheckTinyAsrBin)
                 v.text("ta-stat", state.tinyasr_bin_status, muted_st)
@@ -2021,7 +2248,7 @@ fn draw_logs_tab(state: AppState, mut v: ui.View<Msg>, pal: LumaPalette, loc: st
     }
 }
 
-pub fn run_gui() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost, luma_desktop.Host, HttpTransport, UpdateTransport } {
+pub fn run_gui() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost, luma_desktop.Host, HttpTransport, UpdateTransport } {
     let state = init_app_state()
     ui.app.run(
         "Luma Subtitle",
