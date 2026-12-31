@@ -110,3 +110,120 @@
 ### Export reliability
 - Export subtitles to SMB/NFS network shares again. macOS implements `File::sync_all` as `fcntl(F_FULLFSYNC)`, which these clients reject with `ENOTSUP` (`os error 45`) after the copy has already succeeded. That refusal is now treated as a best-effort flush instead of failing the whole export; local disks keep the existing durable write, and genuine write errors such as `ENOSPC` or `EIO` still fail and roll back the new files.
 - Add regression coverage for publishing through a share that refuses the flush, and for rolling back when the copy itself fails.
+
+## 1.2.5 — 2026-10-13
+
+### Subtitle workbench
+- Put readable, aligned source and translated cues at the center of task details. Keep task settings in a collapsible inspector and logs in a bounded drawer so controls remain reachable in compact windows.
+- Carry cue selection into editing and show missing, duplicate, or mismatched cue references explicitly. Preserve snapshot-checked saving and unsaved-draft navigation protection.
+- Unify the task queue, settings, keyboard focus, selection, and status styling. Keep advanced explanations behind disclosures and retain one-click local setup consent.
+- Use lowercase luma in the interface. Installed application, executable, data-directory, and updater identities stay compatible.
+
+### Validation boundary
+- Add component and browser-fixture regression coverage for compact layouts, cue pairing, edit continuity, queue actions, and settings drafts. Browser previews use sample data and are excluded from the shipping application.
+- Preserve the native Windows/macOS installation IPC and ASR compatibility gates. No new inference, hardware-performance, or credential-storage claims.
+
+## 1.2.4 — 2026-10-11
+
+### One-click local subtitle setup
+- Replace the optional-engine component wall with a compact setup card: ready components, remaining download size and one primary action. Move model choices, versions, sources, repair/removal and detailed environment guidance into advanced sections.
+- Confirm the missing runtime, recognition model and required Qwen timing model together, then install them sequentially through the existing verified installer. Exact runtime plan and third-party terms acceptance remain required; model licenses are disclosed separately.
+- Stop on failure or cancellation and keep completed components. Retry rechecks installed files and skips exact, verified matches. Leaving the setup page stops the owned queue; cancellation after activation may finish the current component but never starts another. Model downloads do not gain byte-level pause/resume.
+- Enable the explicit configuration action only when all required managed components are verified. Filling the configuration still requires the existing Settings or task Save action.
+
+### Validation boundary
+- Add planner, queue and UI regression coverage for duplicate clicks, interrupted steps, stale selections and terms, cancellation, consent reuse, fresh retries and validated configuration use. The developer-only browser preview uses deterministic data and cannot download or install real components.
+- Retain native Windows/macOS installation IPC gates, production fixture isolation and the existing optional-ASR compatibility gates. Default Whisper behavior, local translation, credential storage and installer trust checks are unchanged. This UI change makes no new inference, speed, GPU or memory-fit claims.
+
+## 1.2.3 — 2026-10-11
+
+### Local translation installation reliability
+- Move the 64 KiB asynchronous SHA-256 read buffer to the heap, reducing stack pressure through the installation IPC futures while retaining exact sizes, SHA-256 pins, redirect restrictions and extraction limits.
+- Bound GPU detection by time and output on an owned worker. A missing or unresponsive NVIDIA driver no longer blocks an async executor indefinitely.
+- Report model activation/rename failures as terminal failures in backend download status. Guard settings polls against newer progress events and keep the entire local install/download/save operation locked against repeated clicks.
+- Validate managed llama.cpp installations against the current reviewed artifact identities and a complete bounded file-integrity receipt. Missing DLLs, corrupt files and stale installs trigger staged repair. Preserve the previous directory and its incidental user-added files in a recoverable backup, leave external binaries and the standard model directory untouched, and prefer the newly installed managed bundle over legacy copies. Repair is refused when a currently selected model/runtime lives inside the engine tree; historical/custom paths within a repaired tree may need reselection from its backup.
+- Prefer the reviewed CPU package for new Windows installs without an NVIDIA hint. Absence of NVIDIA is no longer treated as proof of Vulkan support; CPU translation can be slower. Previously verified current managed backend choices are retained. NVIDIA selection is still a hint, not a guarantee of CUDA compatibility.
+- Retain a bounded, sanitized llama-server startup diagnostic tail and process exit status, including Windows hexadecimal status. Successful startup stops diagnostic retention; no automatic retry of generated translation output is added.
+
+### Validation boundary
+- Add native release-mode installation IPC regression checks with a real webview, generated Tauri command wrappers, fixed small fixture data, isolated temporary directories and a separate subprocess per case. Shipping app builds keep the fixture features disabled.
+- The inline-buffer comparison isolates the old versus heap buffer representation in the candidate command path. It is not a full v1.2.2 reproduction. The reported Windows application exit has not been reproduced on the user's machine, and this release does not claim a confirmed stack-overflow root cause.
+- Native fixture checks establish installation/error-state behavior, not real model inference, GPU compatibility, performance, or user-hardware coverage. Existing credential storage and optional/default transcription-engine behavior are unchanged.
+
+## 1.2.2 — 2026-10-11
+
+### Local translation engine
+- Update the reviewed llama.cpp pins from b11243 to the current upstream b11552 build for macOS arm64 and Windows x64 (CUDA 12.4, Vulkan, CPU and CPU arm64). The previous pin could break local translation on some systems after 1.2.1 changed the installer from an upstream “latest release” download to a fixed, reviewed build.
+- Re-verify every executable pin against the upstream release metadata: exact byte sizes and SHA-256 digests were re-downloaded and confirmed for all five llama.cpp payloads and the byte-identical CUDA runtime package.
+- Re-validate the extraction bounds against the new payloads: the reviewed CUDA/Vulkan/CPU zips and the macOS tar were fully extracted under the production limits, and the reviewed Metal tar bound now accounts for the materialized dylib links.
+- The CUDA runtime (`cudart-llama-bin-win-cuda-12.4-x64.zip`) is byte-identical between builds; the pin now points at the current release while preserving the same digest.
+
+### Validation boundary
+- Rust regression tests pass on the new pins. The new Metal tar extraction test runs the reviewed tar against the real b11552 archive; it is skipped when the local validation fixture is absent.
+- The prior 1.2.1 review boundary is unchanged: no new inference, performance or physical-hardware claims. Windows engine compatibility was not re-tested on native Windows hardware in this environment; the platform matrix in the Release workflow remains the native build gate.
+
+## 1.2.1 — 2026-10-10
+
+### Security and reliability
+- Bind API credentials to normalized provider/origin. Saved tasks cannot borrow a key from a different current endpoint. Existing ambiguous keys require explicit one-origin binding in Settings; API redirects are refused.
+- Run OpenCode only through an isolated text-only profile for reviewed version 1.18.35. Global/project plugins, MCP, inherited overrides, tool use and subagents are disabled; effective configuration and tool-denial checks run before subtitle submission. Unsupported versions and managed/custom provider profiles fail closed. Existing built-in provider logins remain usable; no new credentials or login is created automatically.
+- Bound CLI detection, model listing and translation by time/output, with owned process groups or Windows Jobs and cancellation/reaping. Abandoned source-build requests also stop owned processes before staging cleanup.
+- Pin new FFmpeg, whisper.cpp, llama.cpp, Whisper/Silero and Hy-MT2 downloads to reviewed URLs, revisions, SHA-256 and exact sizes. Strict resume, redirect, extraction and atomic activation checks preserve an existing working install on failure. Existing user-supplied/bundled binaries are not retroactively certified.
+- Restrict renderer content/network policy. Existing SQLite credential storage is intentionally retained; it remains readable to sufficiently privileged local software and backups. This release does not encrypt or migrate stored keys.
+
+### Queue and memory
+- Fix fresh optional-engine tasks incorrectly requiring a legacy whisper.cpp model path. Original-engine tasks keep that requirement.
+- Remove the unused completed-subtitle memory cache entirely. In-flight results stay operation-owned; persisted previews and exports load on demand, avoiding cumulative retained subtitle text after jobs complete.
+
+### Validation boundary
+- Regression coverage includes saved-task credential mismatches, explicit legacy binding, fresh-settings optional-engine queue UI flows, bounded child-process lifecycle and legacy artifact trust/extraction.
+- The pinned native OpenCode proof uses a disposable loopback dummy provider, forced filesystem/command/MCP/subagent tool calls and a private-file canary. It uses no real credentials or paid model service. It establishes the reviewed profile's capability boundary, not a general OS sandbox for arbitrary custom commands or malicious user-installed executables.
+- Native app checks, applicable existing optional-runtime tests and independent review are release gates. This patch does not add new Qwen/MLX/CUDA inference, performance, peak-memory or physical-desktop GUI claims; 1.2.0's documented limitations still apply.
+
+## 1.2.0 — 2026-10-10
+
+### Optional local transcription engines
+- Add experimental Whisper acceleration with faster-whisper on CPU/CUDA and MLX Whisper on native Apple Silicon. Keep the existing whisper.cpp engine and GGML/Turbo models as the default path.
+- Add experimental Qwen3-ASR 0.6B/1.7B with a separate mandatory Qwen3-ForcedAligner model for validated subtitle timestamps. The Qwen adapter supports CPU/CUDA; macOS Qwen uses CPU.
+- Reuse an optional engine's loaded model between jobs, report the observed device and cold/warm timings, and release its process and memory on cancellation or shutdown.
+- Add local capability/model checks, actionable setup errors, storage estimates, and forced-alignment/CJK subtitle validation.
+
+### Setup and compatibility
+- Add user-triggered installation of verified private engine components and separate model downloads, with size/storage information, progress, cancellation, repair, removal and atomic activation. No user-installed Python, terminal commands, system PATH changes or automatic first-launch downloads.
+- Assemble exact pinned binary wheels with the app's private pinned pip, fully offline, after the user reviews sources and applicable terms. The published Windows CPU wheel was source-built; app setup downloads that pinned wheel and does not compile or resolve dependencies over the network.
+- Enable all four opt-in experimental managed recipes with exact input pins and applicable terms. Windows Whisper uses the separately published CPU-only CTranslate2 wheel with its full native notices and one-thread cleanup policy; no vendor CUDA/MKL/OpenMP wheel is substituted.
+- Managed components provide Windows Whisper CPU, Apple Silicon MLX Whisper/Metal, and Qwen CPU on both platforms. They do not include CUDA; advanced external runtimes remain optional. Failed setup retains the previous component and never deletes external models.
+- Existing settings, downloaded GGML models, results, subtitle import/export and updater configuration are preserved. Existing users do not need Python or receive optional-runtime requirements unless they select a new engine.
+- Qwen CPU keeps both ASR and aligner weights resident as float32. The 0.6B pair needs roughly 7.5 GB for weights alone, plus runtime/audio/activation memory; do not assume an 8 GB device can run it.
+
+### Validation boundary
+- Windows/macOS regression coverage includes the optional worker protocol, cancellation, shutdown, stale-result handling, Unicode paths and legacy defaults.
+- A real Linux CPU faster-whisper tiny-model smoke passed transcription, timed SRT/export, warm reuse, cancellation and recovery. Actual Qwen package imports/API compatibility were checked without loading Qwen weights.
+- All four native runtime jobs passed at source `401c344b6e9786ba52af280639b57b7c3ed27dbf` in [run 38026666599](https://github.com/csic21/luma-subtitle/actions/runs/38026666599), including private install/repair/cancel/remove. A real Metal tensor check passed; MLX speech inference remains unverified.
+- The published Windows CPU wheel passed fresh fixed-path byte repeatability. Native reference checks passed Tiny/JFK cold/warm timed inference, model switch, unload and normal EOF under the one-thread policy. Actual Rust receipt-selected tests passed SRT/export, active cancellation/recovery and process/lease cleanup under a test-owned managed root/catalog. Global embedded-catalog path selection and full desktop UI/queue behavior remain untested.
+- Exact-final-source app checks, all four native runtime jobs and independent review remain separate gates before merge and the 1.2.0 application release.
+- A bounded Windows CPU Qwen3-ASR 0.6B + ForcedAligner-0.6B proof passed at source `401c344b6e9786ba52af280639b57b7c3ed27dbf` in [run 38028126893](https://github.com/csic21/luma-subtitle/actions/runs/38028126893). The exact pinned 3,720,689,099-byte model pair downloaded successfully, and the 11-second JFK fixture produced three valid timestamped segments. Cold-worker elapsed was 36.875 seconds, including startup/model loading, ASR/alignment and process completion, excluding setup/downloads. Resource gating and owned cache/private-output cleanup passed. This is a single-host functional check, not a real-time or performance claim.
+- The earlier bounded Windows Qwen attempt at source `0875deb4430ac84de1fabc80a9f4454589e13fba` in [run 38024179671](https://github.com/csic21/luma-subtitle/actions/runs/38024179671) passed fresh native readiness and resource gates, downloaded five metadata/tokenizer files (1,736,805 bytes), then rejected the first model-weight redirect before inference. Owned child/cache/private-output cleanup was confirmed; the exact rejected host was not recorded. The two-host CDN compatibility correction was independently documented; the later successful run does not establish the earlier rejected host.
+- Qwen 1.7B/macOS inference, warm reuse, Qwen managed-worker lifecycle/cancellation/export/GUI, general memory fit and peak memory, MLX speech and CUDA inference/GPU performance, representative quality/speed comparisons, and a full native desktop UI/queue smoke remain unverified. New engines remain opt-in and experimental; no speed or quality improvement is promised.
+
+## 1.1.15 — 2026-10-09
+
+### Subtitle editing
+- Search subtitle text, jump to cue IDs, compare source and translation, and edit translated cues without changing IDs or timing.
+- Save pending task settings before starting an operation, prevent duplicate submissions, and refresh previews when result content changes.
+
+### Reliable jobs and exports
+- Version results and guard publication by the current task attempt so cancelled or obsolete work cannot replace newer results.
+- Invalidate translations after retranscription or translation-setting changes. Preserve previous exports and roll back new export files when publication fails.
+- Make API, CLI, and local-model translation cancellation responsive, and clean up owned processes and output readers.
+
+### Translation and transcription
+- Refill bounded translation slots as each shard finishes, checkpoint completed shards immediately, and retry transient API failures with a limited budget.
+- Accept valid translated dialogue containing phrases such as “I cannot” without unnecessary retry; reject duplicate IDs and blank translations.
+- Report transcription progress, elapsed time, timing breakdowns, and the observed inference backend. Avoid oversubscribing low-core machines.
+- Fix the macOS Whisper source-release URL and response contract.
+
+### Validation and compatibility
+- Add Windows/macOS pull-request checks and focused lifecycle, parser, editing, and cancellation regressions.
+- API-key storage, updater keys, and model-quality defaults are unchanged.
+- Actual inference-speed gains have not been benchmarked on user hardware. Native desktop UI and visual checks were not performed in this validation environment.
