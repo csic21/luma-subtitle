@@ -1,0 +1,499 @@
+namespace luma_subtitle
+
+/// Pre-resolved directories passed from the UI thread so background workers
+/// never need the non-shareable `std.sys.Env` service.
+@derive(std.Eq, std.Show)
+pub struct BgContext {
+    pub tmp_dir: str
+    pub cfg_dir: str
+    pub home_dir: str
+    pub tools_dir: str
+    pub updates_dir: str
+}
+
+pub fn capture_bg_context() -> BgContext needs { std.sys.Env } {
+    BgContext {
+        tmp_dir: temp_dir()
+        cfg_dir: config_dir()
+        home_dir: std.sys.Env.var_non_empty("HOME") ?? (std.sys.Env.var_non_empty("USERPROFILE") ?? "")
+        tools_dir: tools_dir()
+        updates_dir: default_updates_dir()
+    }
+}
+
+pub enum BgRequest {
+    TranscribeTasks { tasks: Vec<MediaTask>, settings: Settings, ctx: BgContext }
+    TranslateTasks { tasks: Vec<MediaTask>, settings: Settings, ctx: BgContext }
+    PipelineTasks { tasks: Vec<MediaTask>, settings: Settings, ctx: BgContext }
+    DownloadWhisperModel { preset_id: str, settings: Settings, ctx: BgContext }
+    DownloadTinyAsrPack { pack_id: str, settings: Settings, ctx: BgContext }
+    InstallTool { tool: str, prefer_cuda: bool, ctx: BgContext }
+    ResolveWindowsWhisper { prefer_cuda: bool }
+    TestTranslation { settings: Settings, ctx: BgContext }
+    CheckUpdate
+    InstallUpdate { ctx: BgContext }
+    Shutdown
+}
+
+pub enum BgEvent {
+    Log(str)
+    Banner(str)
+    TaskStatusUpdate { task_id: u64, status: TaskStatus, progress: f32, message: str }
+    TaskTranscribed { task_id: u64, segments: Vec<SubtitleSegment>, message: str }
+    TaskTranslated { task_id: u64, translations: Vec<TranslatedSegment>, completed: bool, partial: bool, message: str }
+    TaskExported { task_id: u64, exported_path: str, message: str }
+    TaskFailed { task_id: u64, message: str }
+    WhisperModelInstalled { preset_id: str, dest_path: str, is_vad: bool, message: str }
+    TinyAsrPackInstalled { pack_id: str, dir: str, message: str }
+    ToolInstalled { tool: str, bin_path: str, message: str }
+    WindowsWhisperResolved { text: str }
+    TranslationTestResult { ok: bool, message: str }
+    UpdateChecked { ok: bool, has_new: bool, status: str, notes: str, release_url: str, asset: Option<UpdateAsset> }
+    UpdateInstallResult { ok: bool, should_quit: bool, status: str, message: str }
+    JobFinished { cancelled: bool, summary: str }
+}
+
+fn send_evt(sink: std.sync.Sink<BgEvent>, move ev: BgEvent) {
+    let _ = sink.try_send(move ev)
+}
+
+/// Bounded-concurrency counter helper for verifying PoolTasks + cancel_flag behavior in tests.
+pub fn count_concurrent_until_cancel(
+    count: u64,
+    max_concurrency: u64,
+    cancel_at: u64,
+    cancel: std.sync.Shared<std.sync.Atomic<u32>>,
+) -> u64 needs { std.tasks.Tasks } {
+    if count == 0 {
+        return 0
+    }
+    let conc = normalize_concurrency(max_concurrency)
+    let done_counter = std.sync.Shared.new_atomic(0u64)
+    defer { std.sync.Shared.release_atomic(move done_counter) }
+    std.tasks.for_n_unordered(count, conc, { i =>
+        if cancel_flag_is_set(cancel) {
+            return ()
+        }
+        if cancel_at < count && i == cancel_at {
+            cancel_flag_set(cancel)
+            return ()
+        }
+        done_counter.with({ a => let _ = a.fetch_add(1u64, .SeqCst) })
+    })
+    done_counter.with({ a => a.load(.SeqCst) })
+}
+
+fn bg_transcribe_one(
+    task: MediaTask,
+    global_settings: Settings,
+    ctx: BgContext,
+    sink: std.sync.Sink<BgEvent>,
+    cancel: std.sync.Shared<std.sync.Atomic<u32>>,
+) -> Option<Vec<SubtitleSegment>> needs { std.sys.Process, std.sys.Fs } {
+    if cancel_flag_is_set(cancel) {
+        return .None
+    }
+    let eff = resolve_task_settings(global_settings, task)
+    if task.source_kind == "subtitle" {
+        if !task.segments.is_empty() {
+            return .Some(task.segments.clone())
+        }
+        send_evt(sink, .TaskFailed { task_id: task.id, message: "字幕任务未包含任何条目" })
+        return .None
+    }
+    let wav_path = "${task.work_dir}/audio-16k.wav"
+    let out_prefix = "${task.work_dir}/whisper"
+    send_evt(sink, .TaskStatusUpdate { task_id: task.id, status: .Extracting, progress: 0.15, message: "正在提取 16kHz 单声道音频..." })
+    let extract_err: Option<str> = try {
+        extract_audio_wav_cancellable(eff.ffmpeg_path, task.media_path, wav_path, cancel)?
+        .None
+    } catch {
+        e => .Some(e.message)
+    }
+    if extract_err is .Some(msg) {
+        if cancel_flag_is_set(cancel) {
+            send_evt(sink, .TaskStatusUpdate { task_id: task.id, status: .Pending, progress: 0.0, message: "已取消转写" })
+        } else {
+            send_evt(sink, .TaskFailed { task_id: task.id, message: msg.clone() })
+            send_evt(sink, .Log("任务 #${task.id} 提取音频失败: $msg"))
+        }
+        return .None
+    }
+    let engine_label = match asr_engine_from_str(eff.asr_engine) {
+        .TinyAsr => "Telegram TinyASR"
+        .Whisper => "whisper-cli"
+    }
+    send_evt(sink, .TaskStatusUpdate { task_id: task.id, status: .Transcribing, progress: 0.45, message: "正在调用 $engine_label 离线转写..." })
+    let segs_res: Result<Vec<SubtitleSegment>, str> = try {
+        .Ok(transcribe_wav_cancellable(eff, wav_path, out_prefix, ctx.home_dir, ctx.cfg_dir, cancel)?)
+    } catch {
+        e => .Err(e.message)
+    }
+    match segs_res {
+        .Ok(segs) => {
+            let msg = "转写完成（$engine_label）：${segs.len()} 条字幕"
+            send_evt(sink, .TaskTranscribed { task_id: task.id, segments: segs.clone(), message: msg.clone() })
+            send_evt(sink, .Log("任务 #${task.id} $msg"))
+            .Some(segs)
+        }
+        .Err(msg) => {
+            if cancel_flag_is_set(cancel) {
+                send_evt(sink, .TaskStatusUpdate { task_id: task.id, status: .Pending, progress: 0.0, message: "已取消转写" })
+            } else {
+                send_evt(sink, .TaskFailed { task_id: task.id, message: msg.clone() })
+                send_evt(sink, .Log("任务 #${task.id} 转写失败: $msg"))
+            }
+            .None
+        }
+    }
+}
+
+fn bg_translate_one(
+    task: MediaTask,
+    segs: [SubtitleSegment],
+    global_settings: Settings,
+    ctx: BgContext,
+    sink: std.sync.Sink<BgEvent>,
+    cancel: std.sync.Shared<std.sync.Atomic<u32>>,
+) -> Option<Vec<TranslatedSegment>> needs { HttpTransport, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if cancel_flag_is_set(cancel) {
+        return .None
+    }
+    if segs.is_empty() {
+        send_evt(sink, .TaskFailed { task_id: task.id, message: "请先完成转写或导入字幕，再执行翻译" })
+        return .None
+    }
+    let eff = resolve_task_settings(global_settings, task)
+    send_evt(sink, .TaskStatusUpdate { task_id: task.id, status: .Translating, progress: 0.65, message: "正在分片翻译字幕（支持断点续翻）..." })
+    let cp_path = "${task.work_dir}/translation-checkpoint.json"
+    let outcome = translate_with_resume_ex(segs, eff, cp_path, ctx.tmp_dir, cancel)
+    for w in 0..outcome.warnings.len() {
+        send_evt(sink, .Log("任务 #${task.id} 警告: ${outcome.warnings[w]}"))
+    }
+    if outcome.completed {
+        let msg = "翻译完成：${outcome.completed_segments}/${outcome.total_segments} 条（续翻复用 ${outcome.resumed_from_checkpoint} 条）"
+        send_evt(sink, .TaskTranslated {
+            task_id: task.id
+            translations: outcome.translations.clone()
+            completed: true
+            partial: false
+            message: msg.clone()
+        })
+        send_evt(sink, .Log("任务 #${task.id} $msg"))
+        return .Some(outcome.translations)
+    }
+    let err = outcome.error_message ?? "翻译中断"
+    let has_partial = outcome.completed_segments > 0
+    send_evt(sink, .TaskTranslated {
+        task_id: task.id
+        translations: outcome.translations.clone()
+        completed: false
+        partial: has_partial
+        message: err.clone()
+    })
+    send_evt(sink, .Log("任务 #${task.id} $err"))
+    .None
+}
+
+fn bg_export_one(
+    task: MediaTask,
+    segs: [SubtitleSegment],
+    translations: [TranslatedSegment],
+    global_settings: Settings,
+    sink: std.sync.Sink<BgEvent>,
+) -> bool needs { std.sys.Fs } {
+    if segs.is_empty() {
+        return false
+    }
+    let eff = resolve_task_settings(global_settings, task)
+    let fmt = export_format_from_str(eff.export_format)
+    let mode = bilingual_mode_from_str(eff.bilingual_mode)
+    let out_dir = if !task.output_dir.trim().is_empty() {
+        task.output_dir.clone()
+    } else if !eff.output_dir.trim().is_empty() {
+        eff.output_dir.clone()
+    } else {
+        parent_dir(task.media_path) ?? "."
+    }
+    let out_path = safe_export_path(task.media_path, task.source_kind, out_dir, export_format_ext(fmt))
+    let content = render_subtitles(segs, translations, fmt, mode)
+    let err_opt: Option<str> = try {
+        if parent_dir(out_path) is .Some(d) {
+            std.sys.Fs.make_dir_all(d)?
+        }
+        std.sys.Fs.write_atomic(out_path, std.bytes.of_str(content).view_of())?
+        .None
+    } catch {
+        e => .Some("$e")
+    }
+    if err_opt is .Some(e) {
+        send_evt(sink, .Log("任务 #${task.id} 导出失败: $e"))
+        return false
+    }
+    let msg = "已导出字幕: $out_path"
+    send_evt(sink, .TaskExported { task_id: task.id, exported_path: out_path, message: msg.clone() })
+    send_evt(sink, .Log("任务 #${task.id} $msg"))
+    true
+}
+
+/// Main background coordinator loop running inside `fork { ... }` on `PoolTasks`.
+pub fn run_bg_worker_loop(
+    req_rx: std.sync.Receiver<BgRequest>,
+    evt_sink: std.sync.Sink<BgEvent>,
+    cancel: std.sync.Shared<std.sync.Atomic<u32>>,
+) needs { std.tasks.Tasks, HttpTransport, UpdateTransport, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let running = true
+    while running {
+        let req_opt: Option<BgRequest> = try {
+            .Some(req_rx.recv()?)
+        } catch {
+            _ => .None
+        }
+        let .Some(req) = req_opt else {
+            break
+        }
+        match req {
+            .Shutdown => {
+                running = false
+            }
+            .TranscribeTasks { tasks, settings, ctx } => {
+                let conc = normalize_concurrency(settings.max_concurrency)
+                send_evt(evt_sink, .Log("后台并发转写启动：${tasks.len()} 个任务，并发度 $conc"))
+                let done_c = std.sync.Shared.new_atomic(0u64)
+                defer { std.sync.Shared.release_atomic(move done_c) }
+                if !tasks.is_empty() {
+                    std.tasks.for_n_unordered(tasks.len(), conc, { i =>
+                        if !cancel_flag_is_set(cancel) {
+                            if bg_transcribe_one(tasks[i], settings, ctx, evt_sink, cancel) is .Some(_) {
+                                done_c.with({ a => let _ = a.fetch_add(1u64, .SeqCst) })
+                            }
+                        }
+                    })
+                }
+                let ok_count = done_c.with({ a => a.load(.SeqCst) })
+                let was_cancelled = cancel_flag_is_set(cancel)
+                let summary = if was_cancelled {
+                    "转写已停止（已完成 $ok_count/${tasks.len()}）"
+                } else {
+                    "批量转写完成：成功 $ok_count/${tasks.len()} 个任务"
+                }
+                send_evt(evt_sink, .JobFinished { cancelled: was_cancelled, summary: summary })
+            }
+            .TranslateTasks { tasks, settings, ctx } => {
+                let conc = normalize_concurrency(settings.max_concurrency)
+                send_evt(evt_sink, .Log("后台并发翻译启动：${tasks.len()} 个任务，并发度 $conc"))
+                let done_c = std.sync.Shared.new_atomic(0u64)
+                defer { std.sync.Shared.release_atomic(move done_c) }
+                if !tasks.is_empty() {
+                    std.tasks.for_n_unordered(tasks.len(), conc, { i =>
+                        if !cancel_flag_is_set(cancel) {
+                            if bg_translate_one(tasks[i], tasks[i].segments, settings, ctx, evt_sink, cancel) is .Some(_) {
+                                done_c.with({ a => let _ = a.fetch_add(1u64, .SeqCst) })
+                            }
+                        }
+                    })
+                }
+                let ok_count = done_c.with({ a => a.load(.SeqCst) })
+                let was_cancelled = cancel_flag_is_set(cancel)
+                let summary = if was_cancelled {
+                    "翻译已停止（已完成 $ok_count/${tasks.len()}）"
+                } else {
+                    "批量翻译完成：成功 $ok_count/${tasks.len()} 个任务"
+                }
+                send_evt(evt_sink, .JobFinished { cancelled: was_cancelled, summary: summary })
+            }
+            .PipelineTasks { tasks, settings, ctx } => {
+                let conc = normalize_concurrency(settings.max_concurrency)
+                send_evt(evt_sink, .Log("后台一键流水线启动：${tasks.len()} 个任务，并发度 $conc"))
+                let done_c = std.sync.Shared.new_atomic(0u64)
+                defer { std.sync.Shared.release_atomic(move done_c) }
+                if !tasks.is_empty() {
+                    std.tasks.for_n_unordered(tasks.len(), conc, { i =>
+                        if !cancel_flag_is_set(cancel) {
+                            let t = tasks[i]
+                            let segs_opt: Option<Vec<SubtitleSegment>> = if t.source_kind == "subtitle" && !t.segments.is_empty() {
+                                .Some(t.segments.clone())
+                            } else {
+                                bg_transcribe_one(t, settings, ctx, evt_sink, cancel)
+                            }
+                            if segs_opt is .Some(segs) {
+                                if !cancel_flag_is_set(cancel) {
+                                    if bg_translate_one(t, segs, settings, ctx, evt_sink, cancel) is .Some(tr_list) {
+                                        if bg_export_one(t, segs, tr_list, settings, evt_sink) {
+                                            done_c.with({ a => let _ = a.fetch_add(1u64, .SeqCst) })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    })
+                }
+                let ok_count = done_c.with({ a => a.load(.SeqCst) })
+                let was_cancelled = cancel_flag_is_set(cancel)
+                let summary = if was_cancelled {
+                    "流水线已停止（已完成 $ok_count/${tasks.len()}）"
+                } else {
+                    "流水线完成：成功 $ok_count/${tasks.len()} 个任务"
+                }
+                send_evt(evt_sink, .JobFinished { cancelled: was_cancelled, summary: summary })
+            }
+            .DownloadWhisperModel { preset_id, settings, ctx } => {
+                if find_model_preset(preset_id) is .Some(preset) {
+                    let dest_dir = "${strip_trailing_slashes(ctx.cfg_dir)}/models"
+                    let dest_path = "$dest_dir/${preset.file_name}"
+                    send_evt(evt_sink, .Log("开始后台下载 Whisper 模型 ${preset.id} -> $dest_path"))
+                    let err_opt: Option<str> = try {
+                        download_file_via_curl_cancellable(preset.url, dest_path, cancel)?
+                        .None
+                    } catch {
+                        e => .Some(e.message)
+                    }
+                    if err_opt is .Some(msg) {
+                        send_evt(evt_sink, .Log("模型下载失败: $msg"))
+                        send_evt(evt_sink, .JobFinished { cancelled: cancel_flag_is_set(cancel), summary: "模型下载失败: $msg" })
+                    } else {
+                        let is_vad = preset.id.starts_with("silero-vad")
+                        let msg = "已下载并绑定模型 ${preset.id} -> $dest_path"
+                        send_evt(evt_sink, .WhisperModelInstalled { preset_id: preset.id, dest_path: dest_path, is_vad: is_vad, message: msg.clone() })
+                        send_evt(evt_sink, .JobFinished { cancelled: false, summary: msg })
+                    }
+                } else {
+                    send_evt(evt_sink, .JobFinished { cancelled: false, summary: "未找到 Whisper 模型预设: $preset_id" })
+                }
+            }
+            .DownloadTinyAsrPack { pack_id, settings, ctx } => {
+                let model_dir = if settings.tinyasr_model_dir.trim().is_empty() {
+                    "${strip_trailing_slashes(ctx.cfg_dir)}/models/tinyasr"
+                } else {
+                    settings.tinyasr_model_dir.trim().clone()
+                }
+                send_evt(evt_sink, .Log("开始后台下载并校验 TinyASR 模型包 $pack_id -> $model_dir"))
+                let res: Result<str, str> = try {
+                    .Ok(download_tinyasr_pack_cancellable(pack_id, model_dir, cancel)?)
+                } catch {
+                    e => .Err(e.message)
+                }
+                match res {
+                    .Ok(out_path) => {
+                        let msg = "TinyASR 模型包 $pack_id 已就绪（SHA-256 校验通过）: $out_path"
+                        send_evt(evt_sink, .TinyAsrPackInstalled { pack_id: pack_id, dir: model_dir, message: msg.clone() })
+                        send_evt(evt_sink, .JobFinished { cancelled: false, summary: msg })
+                    }
+                    .Err(msg) => {
+                        send_evt(evt_sink, .Log("TinyASR 下载失败: $msg"))
+                        send_evt(evt_sink, .JobFinished { cancelled: cancel_flag_is_set(cancel), summary: "TinyASR 下载失败: $msg" })
+                    }
+                }
+            }
+            .InstallTool { tool, prefer_cuda, ctx } => {
+                send_evt(evt_sink, .Log("开始后台一键安装工具 $tool -> ${ctx.tools_dir}"))
+                let res: Result<str, str> = if tool == "ffmpeg" {
+                    try {
+                        .Ok(install_managed_ffmpeg(ctx.tools_dir, cancel)?)
+                    } catch {
+                        e => .Err(e.message)
+                    }
+                } else {
+                    try {
+                        .Ok(install_managed_whisper_cli(ctx.tools_dir, prefer_cuda, cancel)?)
+                    } catch {
+                        e => .Err(e.message)
+                    }
+                }
+                match res {
+                    .Ok(bin_path) => {
+                        let msg = "已一键安装并绑定 $tool -> $bin_path"
+                        send_evt(evt_sink, .ToolInstalled { tool: tool, bin_path: bin_path, message: msg.clone() })
+                        send_evt(evt_sink, .JobFinished { cancelled: false, summary: msg })
+                    }
+                    .Err(msg) => {
+                        send_evt(evt_sink, .Log("安装 $tool 失败: $msg"))
+                        send_evt(evt_sink, .JobFinished { cancelled: cancel_flag_is_set(cancel), summary: "安装 $tool 失败: $msg" })
+                    }
+                }
+            }
+            .ResolveWindowsWhisper { prefer_cuda } => {
+                let res: Result<ReleaseAsset, str> = try {
+                    .Ok(fetch_whisper_windows_x64_release(prefer_cuda)?)
+                } catch {
+                    e => .Err(e.message)
+                }
+                match res {
+                    .Ok(asset) => {
+                        let text = "${asset.tag} · ${asset.name} -> ${asset.download_url}"
+                        send_evt(evt_sink, .WindowsWhisperResolved { text: text.clone() })
+                        send_evt(evt_sink, .JobFinished { cancelled: false, summary: "已解析 Windows x64 whisper.cpp: ${asset.tag} / ${asset.name}" })
+                    }
+                    .Err(msg) => {
+                        send_evt(evt_sink, .WindowsWhisperResolved { text: "解析失败: $msg" })
+                        send_evt(evt_sink, .JobFinished { cancelled: false, summary: "解析 Windows x64 whisper.cpp 失败: $msg" })
+                    }
+                }
+            }
+            .TestTranslation { settings, ctx } => {
+                let res: Result<str, str> = try {
+                    .Ok(test_translation_connection(settings, ctx.tmp_dir, cancel)?)
+                } catch {
+                    e => .Err(e.message)
+                }
+                match res {
+                    .Ok(msg) => {
+                        send_evt(evt_sink, .TranslationTestResult { ok: true, message: "连接成功: $msg" })
+                        send_evt(evt_sink, .JobFinished { cancelled: false, summary: "翻译连接测试通过: $msg" })
+                    }
+                    .Err(msg) => {
+                        send_evt(evt_sink, .TranslationTestResult { ok: false, message: "连接失败: $msg" })
+                        send_evt(evt_sink, .JobFinished { cancelled: cancel_flag_is_set(cancel), summary: "翻译连接测试失败: $msg" })
+                    }
+                }
+            }
+            .CheckUpdate => {
+                let res: Result<UpdateCheckResult, str> = try {
+                    .Ok(check_for_update()?)
+                } catch {
+                    e => .Err(e.message)
+                }
+                match res {
+                    .Ok(r) => {
+                        let st = if r.has_update {
+                            "发现新版本 v${r.latest_version}（当前 v${r.current_version}）"
+                        } else {
+                            "已是最新版本 v${r.current_version}"
+                        }
+                        send_evt(evt_sink, .UpdateChecked {
+                            ok: true
+                            has_new: r.has_update
+                            status: st.clone()
+                            notes: r.notes
+                            release_url: r.release_url
+                            asset: r.asset
+                        })
+                        send_evt(evt_sink, .JobFinished { cancelled: false, summary: st })
+                    }
+                    .Err(msg) => {
+                        let st = "检查更新失败: $msg"
+                        send_evt(evt_sink, .UpdateChecked {
+                            ok: false
+                            has_new: false
+                            status: st.clone()
+                            notes: ""
+                            release_url: RELEASES_PAGE_URL
+                            asset: .None
+                        })
+                        send_evt(evt_sink, .JobFinished { cancelled: false, summary: st })
+                    }
+                }
+            }
+            .InstallUpdate { ctx } => {
+                let outcome = download_install_and_relaunch_in(ctx.updates_dir, ctx.tmp_dir)
+                send_evt(evt_sink, .UpdateInstallResult {
+                    ok: outcome.should_exit
+                    should_quit: outcome.should_exit
+                    status: outcome.message.clone()
+                    message: outcome.message.clone()
+                })
+                send_evt(evt_sink, .JobFinished { cancelled: false, summary: outcome.message })
+            }
+        }
+    }
+}

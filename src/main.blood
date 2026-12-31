@@ -209,7 +209,9 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, st
                 e => { std.sys.Stdio.write_err_bytes("${e.message}\n") catch { _ => () }; return 1 }
             }
             let cp_path = "$in_path.checkpoint.json"
-            let outcome = translate_with_resume(segs, settings, cp_path)
+            let cli_cancel = std.sync.Shared.new_atomic(0u32)
+            let outcome = translate_with_resume_ex(segs, settings, cp_path, temp_dir(), cli_cancel)
+            std.sync.Shared.release_atomic(move cli_cancel)
             let fmt = export_format_from_str(settings.export_format)
             let mode = bilingual_mode_from_str(settings.bilingual_mode)
             let rendered = render_subtitles(segs, outcome.translations, fmt, mode)
@@ -243,7 +245,9 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, st
             let segs = transcribe_wav(settings, wav_path, prefix) catch {
                 e => { std.sys.Stdio.write_err_bytes("${e.message}\n") catch { _ => () }; return 1 }
             }
-            let outcome = translate_with_resume(segs, settings, cp_path)
+            let cli_cancel = std.sync.Shared.new_atomic(0u32)
+            let outcome = translate_with_resume_ex(segs, settings, cp_path, temp_dir(), cli_cancel)
+            std.sync.Shared.release_atomic(move cli_cancel)
             let fmt = export_format_from_str(settings.export_format)
             let mode = bilingual_mode_from_str(settings.bilingual_mode)
             let rendered = render_subtitles(segs, outcome.translations, fmt, mode)
@@ -322,7 +326,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, st
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, CurlTransport, CurlUpdateTransport, ui.WindowHost, luma_desktop.Host.Live, WinConsoleSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, CurlTransport, CurlUpdateTransport, ui.WindowHost, luma_desktop.Host.Live, WinConsoleSys } {
         let args = std.os.args()
         if args.is_empty() || args[0] == "--gui" {
             run_gui()

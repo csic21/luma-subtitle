@@ -182,15 +182,28 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
         if (hs[k] && hs[k] != INVALID_HANDLE_VALUE) SetHandleInformation(hs[k], HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
     }
 
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+        ZeroMemory(&jeli, sizeof(jeli));
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+    }
+
     if (!CreateProcessW(NULL, child_cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL,
                         (cwd && cwd[0]) ? cwd : NULL, &si, &pi)) {
+        if (job) CloseHandle(job);
         // Bare program names are resolved on PATH by CreateProcessW when lpApplicationName is NULL.
         return 127;
+    }
+    if (job) {
+        AssignProcessToJobObject(job, pi.hProcess);
     }
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 1;
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    if (job) CloseHandle(job);
     return (int)code;
 }

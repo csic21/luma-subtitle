@@ -837,3 +837,533 @@ pub fn check_environment_status(settings: Settings) -> EnvCheckReport needs { st
         tinyasr_packs_installed: installed
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// Batch 2: Cancellable downloads/ASR + One-Click Managed Tool Installers
+// ---------------------------------------------------------------------------
+
+pub const FFMPEG_WIN64_URL: str = "https://github.com/GyanD/codexffmpeg/releases/download/8.1.1/ffmpeg-8.1.1-essentials_build.zip"
+pub const FFMPEG_LINUX64_URL: str = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
+pub const WHISPER_WIN64_FALLBACK_URL: str = "https://github.com/ggml-org/whisper.cpp/releases/download/v1.8.3/whisper-bin-x64.zip"
+
+pub fn download_file_via_curl_cancellable(
+    url: str,
+    dest_path: str,
+    cancel: std.sync.Shared<std.sync.Atomic<u32>>,
+) needs { std.sys.Process, std.sys.Fs } fails { MediaError } {
+    if cancel_flag_is_set(cancel) {
+        fail MediaError { message: "已取消下载" }
+    }
+    if parent_dir(dest_path) is .Some(dir) {
+        std.sys.Fs.make_dir_all(dir) catch {
+            e => fail MediaError { message: "创建下载目录失败: $e" }
+        }
+    }
+    let part_path = "$dest_path.part"
+    std.sys.Fs.remove(part_path) catch { _ => () }
+    let cmd = curl_download_cmd(url, part_path)
+    let out = run_status_cancellable(cmd, .None, cancel) catch {
+        e => {
+            std.sys.Fs.remove(part_path) catch { _ => () }
+            fail MediaError { message: "启动 curl 下载失败: $e" }
+        }
+    }
+    if out.cancelled {
+        std.sys.Fs.remove(part_path) catch { _ => () }
+        fail MediaError { message: "已取消下载" }
+    }
+    if out.exit_code != 0i32 {
+        std.sys.Fs.remove(part_path) catch { _ => () }
+        fail MediaError { message: "curl 下载失败: ${out.stderr.trim()}" }
+    }
+    let st = std.sys.Fs.stat(part_path) catch {
+        e => {
+            std.sys.Fs.remove(part_path) catch { _ => () }
+            fail MediaError { message: "校验下载文件失败: $e" }
+        }
+    }
+    if st.len == 0 {
+        std.sys.Fs.remove(part_path) catch { _ => () }
+        fail MediaError { message: "下载得到空文件（0 字节），已清理临时文件" }
+    }
+    std.sys.Fs.remove(dest_path) catch { _ => () }
+    std.sys.Fs.rename(part_path, dest_path) catch {
+        e => {
+            std.sys.Fs.remove(part_path) catch { _ => () }
+            fail MediaError { message: "原子写入目标文件失败: $e" }
+        }
+    }
+}
+
+pub fn extract_audio_wav_cancellable(
+    ffmpeg_bin: str,
+    input_media: str,
+    output_wav: str,
+    cancel: std.sync.Shared<std.sync.Atomic<u32>>,
+) needs { std.sys.Process, std.sys.Fs } fails { MediaError } {
+    if cancel_flag_is_set(cancel) {
+        fail MediaError { message: "已取消音频提取" }
+    }
+    if parent_dir(output_wav) is .Some(dir) {
+        std.sys.Fs.make_dir_all(dir) catch {
+            e => fail MediaError { message: "创建音频临时目录失败: $e" }
+        }
+    }
+    let resolved_ff = resolve_tool_bin(ffmpeg_bin, "ffmpeg")
+    let cmd = ffmpeg_extract_wav_cmd(resolved_ff, input_media, output_wav)
+    let out = run_status_cancellable(cmd, .None, cancel) catch {
+        e => fail MediaError { message: "执行 ffmpeg 失败: $e" }
+    }
+    if out.cancelled {
+        fail MediaError { message: "已取消音频提取" }
+    }
+    if out.exit_code != 0i32 {
+        fail MediaError { message: "ffmpeg 提取 16kHz 单声道音频失败: ${out.stderr.trim()}" }
+    }
+}
+
+pub fn transcribe_wav_with_whisper_cancellable(
+    settings: Settings,
+    wav_path: str,
+    output_prefix: str,
+    cancel: std.sync.Shared<std.sync.Atomic<u32>>,
+) -> Vec<SubtitleSegment> needs { std.sys.Process, std.sys.Fs } fails { MediaError } {
+    if cancel_flag_is_set(cancel) {
+        fail MediaError { message: "已取消转写" }
+    }
+    if settings.whisper_model_path.trim().is_empty() {
+        fail MediaError { message: "尚未配置 Whisper 模型路径（ggml-*.bin）" }
+    }
+    let resolved_wb = resolve_tool_bin(settings.whisper_bin_path, "whisper-cli")
+    let cmd = whisper_transcribe_cmd(
+        resolved_wb,
+        settings.whisper_model_path,
+        wav_path,
+        output_prefix,
+        settings.whisper_language,
+        settings.enable_vad,
+        settings.vad_model_path,
+    )
+    let out = run_status_cancellable(cmd, .None, cancel) catch {
+        e => fail MediaError { message: "启动 whisper-cli 失败: $e" }
+    }
+    if out.cancelled {
+        fail MediaError { message: "已取消转写" }
+    }
+    if out.exit_code != 0i32 {
+        fail MediaError { message: "whisper-cli 转写失败: ${out.stderr.trim()}" }
+    }
+    let json_path = "$output_prefix.json"
+    let raw = std.sys.Fs.read_text(json_path) catch {
+        std.sys.IoError { .. } => fail MediaError { message: "读取 Whisper 输出 JSON 失败 ($json_path)" }
+        std.Malformed { .. } => fail MediaError { message: "Whisper 输出 JSON 不是有效 UTF-8 ($json_path)" }
+    }
+    parse_whisper_json(raw) catch {
+        e => fail MediaError { message: e.message }
+    }
+}
+
+pub fn resolve_tinyasr_bin_no_env(configured: str, home_dir: str, cfg_dir: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let exe_dir = self_exe_dir()
+    let candidates = tinyasr_bin_search_candidates_with_exe(configured, exe_dir, home_dir, cfg_dir)
+    for i in 0..candidates.len() {
+        if std.sys.Fs.exists(candidates[i]) catch { _ => false } {
+            return candidates[i].clone()
+        }
+    }
+    if configured.trim().is_empty() { "tinyasr-cli" } else { configured.trim().clone() }
+}
+
+pub fn transcribe_wav_with_tinyasr_cancellable(
+    settings: Settings,
+    wav_path: str,
+    output_srt: str,
+    home_dir: str,
+    cfg_dir: str,
+    cancel: std.sync.Shared<std.sync.Atomic<u32>>,
+) -> Vec<SubtitleSegment> needs { std.sys.Process, std.sys.Fs } fails { MediaError } {
+    if cancel_flag_is_set(cancel) {
+        fail MediaError { message: "已取消转写" }
+    }
+    let model_dir = if settings.tinyasr_model_dir.trim().is_empty() {
+        "${strip_trailing_slashes(cfg_dir)}/models/tinyasr"
+    } else {
+        settings.tinyasr_model_dir.trim().clone()
+    }
+    let lang = normalize_tinyasr_language(settings.tinyasr_language)
+    let .Some(pack) = find_tinyasr_pack(lang) else {
+        fail MediaError { message: "TinyASR 不支持语言 '$lang'（支持: en, zh, ja, ko, yue, de, fr, es, it, pt, nl, pl, tr, id, vi）" }
+    }
+    let model_file = tinyasr_pack_file_path(model_dir, pack.id)
+    let vad_file = tinyasr_vad_file_path(model_dir)
+    if !(std.sys.Fs.exists(model_file) catch { _ => false }) {
+        fail MediaError { message: "缺少 TinyASR 语言模型 ($model_file)，请先在「模型与更新」中下载 ${pack.id}" }
+    }
+    if !(std.sys.Fs.exists(vad_file) catch { _ => false }) {
+        fail MediaError { message: "缺少 TinyASR VAD 模型 ($vad_file)，请先下载任一 TinyASR 模型包" }
+    }
+    let bin = resolve_tinyasr_bin_no_env(settings.tinyasr_bin_path, home_dir, cfg_dir)
+    let cmd = tinyasr_transcribe_cmd(bin, model_file, vad_file, wav_path, output_srt)
+    let out = run_status_cancellable(cmd, .None, cancel) catch {
+        e => fail MediaError { message: "启动 tinyasr-cli ($bin) 失败: $e" }
+    }
+    if out.cancelled {
+        fail MediaError { message: "已取消转写" }
+    }
+    if out.exit_code != 0i32 {
+        fail MediaError { message: "tinyasr-cli 转写失败: ${out.stderr.trim()}" }
+    }
+    let raw = std.sys.Fs.read_text(output_srt) catch {
+        std.sys.IoError { .. } => fail MediaError { message: "读取 TinyASR 输出字幕失败 ($output_srt)" }
+        std.Malformed { .. } => fail MediaError { message: "TinyASR 输出字幕不是有效 UTF-8 ($output_srt)" }
+    }
+    parse_srt(raw) catch {
+        e => fail MediaError { message: e.message }
+    }
+}
+
+pub fn transcribe_wav_cancellable(
+    settings: Settings,
+    wav_path: str,
+    output_prefix: str,
+    home_dir: str,
+    cfg_dir: str,
+    cancel: std.sync.Shared<std.sync.Atomic<u32>>,
+) -> Vec<SubtitleSegment> needs { std.sys.Process, std.sys.Fs } fails { MediaError } {
+    match asr_engine_from_str(settings.asr_engine) {
+        .TinyAsr => {
+            let out_srt = "$output_prefix.tinyasr.srt"
+            transcribe_wav_with_tinyasr_cancellable(settings, wav_path, out_srt, home_dir, cfg_dir, cancel)?
+        }
+        .Whisper => transcribe_wav_with_whisper_cancellable(settings, wav_path, output_prefix, cancel)?
+    }
+}
+
+pub fn download_and_install_tinyasr_asset_cancellable(
+    spec: TinyAsrAssetSpec,
+    dest_dir: str,
+    cancel: std.sync.Shared<std.sync.Atomic<u32>>,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { MediaError } {
+    if cancel_flag_is_set(cancel) {
+        fail MediaError { message: "已取消下载" }
+    }
+    std.sys.Fs.make_dir_all(dest_dir) catch {
+        e => fail MediaError { message: "创建 TinyASR 模型目录失败: $e" }
+    }
+    let out_path = "${strip_trailing_slashes(dest_dir)}/${spec.output_name}"
+    let gz_path = "${strip_trailing_slashes(dest_dir)}/${spec.archive_name}"
+    let out_exists = std.sys.Fs.exists(out_path) catch { _ => false }
+    if out_exists {
+        let out_len = try { std.sys.Fs.stat(out_path)?.len } catch { _ => 0u64 }
+        if out_len > 0u64 {
+            let gz_exists = std.sys.Fs.exists(gz_path) catch { _ => false }
+            if gz_exists {
+                let verified = try {
+                    verify_file_sha256(gz_path, spec.gzip_sha256)?
+                    true
+                } catch {
+                    _ => false
+                }
+                if verified {
+                    return out_path
+                }
+            } else {
+                return out_path
+            }
+        }
+    }
+    let need_download = true
+    if std.sys.Fs.exists(gz_path) catch { _ => false } {
+        let ok = try {
+            verify_file_sha256(gz_path, spec.gzip_sha256)?
+            true
+        } catch {
+            _ => false
+        }
+        if ok {
+            need_download = false
+        }
+    }
+    if need_download {
+        download_file_via_curl_cancellable(spec.url, gz_path, cancel)?
+        verify_file_sha256(gz_path, spec.gzip_sha256)?
+    }
+    gunzip_file(gz_path, out_path)?
+    out_path
+}
+
+pub fn download_tinyasr_pack_cancellable(
+    pack_id_or_lang: str,
+    model_dir: str,
+    cancel: std.sync.Shared<std.sync.Atomic<u32>>,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { MediaError } {
+    let .Some(spec) = find_tinyasr_pack(pack_id_or_lang) else {
+        fail MediaError { message: "未找到 TinyASR 模型包: $pack_id_or_lang" }
+    }
+    let _ = download_and_install_tinyasr_asset_cancellable(tinyasr_vad_spec(), model_dir, cancel)?
+    download_and_install_tinyasr_asset_cancellable(spec, model_dir, cancel)?
+}
+
+/// Recursively locate a file by exact lowercase-insensitive name inside a directory.
+pub fn find_file_recursive(root: str, target_name: str, max_depth: u64) -> Option<str> needs { std.sys.Fs } {
+    let want = target_name.trim().lower()
+    if want.is_empty() {
+        return .None
+    }
+    let entries = std.sys.Fs.list(root) catch { _ => return .None }
+    let base = strip_trailing_slashes(root)
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let full = "$base/${e.name}"
+        if (e.kind is .File || e.kind is .Symlink) && e.name.lower() == want {
+            return .Some(full)
+        }
+    }
+    if max_depth == 0 {
+        return .None
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.kind is .Dir {
+            let sub = "$base/${e.name}"
+            if find_file_recursive(sub, target_name, max_depth - 1) is .Some(found) {
+                return .Some(found)
+            }
+        }
+    }
+    .None
+}
+
+pub fn managed_tool_subdir(tools_root: str, tool_name: str) -> str {
+    "${strip_trailing_slashes(tools_root)}/$tool_name"
+}
+
+fn find_homebrew_bin() -> Option<str> needs { std.sys.Fs } {
+    let cands: Vec<str> = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew", "/home/linuxbrew/.linuxbrew/bin/brew"]
+    for i in 0..cands.len() {
+        if std.sys.Fs.exists(cands[i]) catch { _ => false } {
+            return .Some(cands[i].clone())
+        }
+    }
+    .None
+}
+
+fn extract_zip_powershell(
+    zip_path: str,
+    dest_dir: str,
+    cancel: std.sync.Shared<std.sync.Atomic<u32>>,
+) needs { std.sys.Process, std.sys.Fs } fails { MediaError } {
+    std.sys.Fs.make_dir_all(dest_dir) catch {
+        e => fail MediaError { message: "创建解压目录失败: $e" }
+    }
+    let ps_cmd = "Expand-Archive -LiteralPath ${powershell_quote(zip_path)} -DestinationPath ${powershell_quote(dest_dir)} -Force"
+    let cmd = std.sys.Command {
+        program: "powershell"
+        args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 300000000000
+    }
+    let out = run_status_cancellable(cmd, .None, cancel) catch {
+        e => fail MediaError { message: "调用 PowerShell 解压失败: $e" }
+    }
+    if out.cancelled {
+        fail MediaError { message: "已取消解压" }
+    }
+    if out.exit_code != 0i32 {
+        fail MediaError { message: "解压压缩包失败: ${out.stderr.trim()}" }
+    }
+}
+
+fn chmod_executable(path: str, cancel: std.sync.Shared<std.sync.Atomic<u32>>) needs { std.sys.Process, std.sys.Fs } {
+    if std.os.target() is .Windows {
+        return ()
+    }
+    let cmd = std.sys.Command {
+        program: "chmod"
+        args: ["+x", path.clone()]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 10000000000
+    }
+    let _ = run_status_cancellable(cmd, .None, cancel) catch { _ => return () }
+}
+
+/// One-click managed installer for `ffmpeg` into `tools_root`.
+pub fn install_managed_ffmpeg(
+    tools_root: str,
+    cancel: std.sync.Shared<std.sync.Atomic<u32>>,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { MediaError } {
+    if cancel_flag_is_set(cancel) {
+        fail MediaError { message: "已取消安装 ffmpeg" }
+    }
+    let sub = managed_tool_subdir(tools_root, "ffmpeg")
+    if std.os.target() is .Windows {
+        let zip_path = "${strip_trailing_slashes(tools_root)}/ffmpeg-win64.zip"
+        download_file_via_curl_cancellable(FFMPEG_WIN64_URL, zip_path, cancel)?
+        extract_zip_powershell(zip_path, sub, cancel)?
+        std.sys.Fs.remove(zip_path) catch { _ => () }
+        if find_file_recursive(sub, "ffmpeg.exe", 4) is .Some(found) {
+            return found
+        }
+        fail MediaError { message: "已解压 ffmpeg 安装包，但未在 $sub 中找到 ffmpeg.exe" }
+    }
+    if std.os.target() is .MacOs {
+        let existing: Vec<str> = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+        for i in 0..existing.len() {
+            if std.sys.Fs.exists(existing[i]) catch { _ => false } {
+                return existing[i].clone()
+            }
+        }
+        if find_homebrew_bin() is .Some(brew) {
+            let cmd = std.sys.Command {
+                program: brew.clone()
+                args: ["install", "ffmpeg"]
+                cwd: ""
+                stdout: .Capture
+                stderr: .Capture
+                timeout_ns: 600000000000
+            }
+            let out = run_status_cancellable(cmd, .None, cancel) catch {
+                e => fail MediaError { message: "执行 brew install ffmpeg 失败: $e" }
+            }
+            if out.cancelled {
+                fail MediaError { message: "已取消安装 ffmpeg" }
+            }
+            if out.exit_code != 0i32 {
+                fail MediaError { message: "brew install ffmpeg 失败: ${out.stderr.trim()}" }
+            }
+            for i in 0..existing.len() {
+                if std.sys.Fs.exists(existing[i]) catch { _ => false } {
+                    return existing[i].clone()
+                }
+            }
+            return "ffmpeg"
+        }
+        fail MediaError { message: "未检测到 Homebrew，请先在终端运行 brew install ffmpeg，或在设置中手动指定 ffmpeg 路径" }
+    }
+    // Linux x86_64: download static BtbN build into tools_root/ffmpeg
+    let tar_path = "${strip_trailing_slashes(tools_root)}/ffmpeg-linux64.tar.xz"
+    download_file_via_curl_cancellable(FFMPEG_LINUX64_URL, tar_path, cancel)?
+    std.sys.Fs.make_dir_all(sub) catch {
+        e => fail MediaError { message: "创建 ffmpeg 目录失败: $e" }
+    }
+    let tar_cmd = std.sys.Command {
+        program: "tar"
+        args: ["-xJf", tar_path.clone(), "-C", sub.clone()]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 300000000000
+    }
+    let out = run_status_cancellable(tar_cmd, .None, cancel) catch {
+        e => fail MediaError { message: "解压 ffmpeg 压缩包失败: $e" }
+    }
+    std.sys.Fs.remove(tar_path) catch { _ => () }
+    if out.cancelled {
+        fail MediaError { message: "已取消安装 ffmpeg" }
+    }
+    if out.exit_code != 0i32 {
+        fail MediaError { message: "tar 解压 ffmpeg 失败: ${out.stderr.trim()}" }
+    }
+    if find_file_recursive(sub, "ffmpeg", 4) is .Some(found) {
+        chmod_executable(found, cancel)
+        return found
+    }
+    fail MediaError { message: "已解压 ffmpeg，但未在 $sub 中找到 ffmpeg 可执行文件" }
+}
+
+/// One-click managed installer for `whisper-cli` into `tools_root`.
+pub fn install_managed_whisper_cli(
+    tools_root: str,
+    prefer_cuda: bool,
+    cancel: std.sync.Shared<std.sync.Atomic<u32>>,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { MediaError } {
+    if cancel_flag_is_set(cancel) {
+        fail MediaError { message: "已取消安装 whisper-cli" }
+    }
+    let sub = managed_tool_subdir(tools_root, "whisper")
+    if std.os.target() is .Windows {
+        let dl_url = try {
+            let asset = fetch_whisper_windows_x64_release(prefer_cuda)?
+            asset.download_url
+        } catch {
+            _ => WHISPER_WIN64_FALLBACK_URL
+        }
+        let zip_path = "${strip_trailing_slashes(tools_root)}/whisper-win64.zip"
+        download_file_via_curl_cancellable(dl_url, zip_path, cancel)?
+        extract_zip_powershell(zip_path, sub, cancel)?
+        std.sys.Fs.remove(zip_path) catch { _ => () }
+        if find_file_recursive(sub, "whisper-cli.exe", 4) is .Some(found) {
+            return found
+        }
+        if find_file_recursive(sub, "main.exe", 4) is .Some(found) {
+            return found
+        }
+        fail MediaError { message: "已解压 whisper.cpp，但未在 $sub 中找到 whisper-cli.exe" }
+    }
+    if std.os.target() is .MacOs {
+        let existing: Vec<str> = ["/opt/homebrew/bin/whisper-cli", "/usr/local/bin/whisper-cli"]
+        for i in 0..existing.len() {
+            if std.sys.Fs.exists(existing[i]) catch { _ => false } {
+                return existing[i].clone()
+            }
+        }
+        if find_homebrew_bin() is .Some(brew) {
+            let cmd = std.sys.Command {
+                program: brew.clone()
+                args: ["install", "whisper-cpp"]
+                cwd: ""
+                stdout: .Capture
+                stderr: .Capture
+                timeout_ns: 600000000000
+            }
+            let out = run_status_cancellable(cmd, .None, cancel) catch {
+                e => fail MediaError { message: "执行 brew install whisper-cpp 失败: $e" }
+            }
+            if out.cancelled {
+                fail MediaError { message: "已取消安装 whisper-cli" }
+            }
+            if out.exit_code != 0i32 {
+                fail MediaError { message: "brew install whisper-cpp 失败: ${out.stderr.trim()}" }
+            }
+            for i in 0..existing.len() {
+                if std.sys.Fs.exists(existing[i]) catch { _ => false } {
+                    return existing[i].clone()
+                }
+            }
+            return "whisper-cli"
+        }
+        fail MediaError { message: "未检测到 Homebrew，请先在终端运行 brew install whisper-cpp" }
+    }
+    // Linux: check common paths or Homebrew
+    let lin_cands: Vec<str> = ["/usr/local/bin/whisper-cli", "/usr/bin/whisper-cli", "/home/linuxbrew/.linuxbrew/bin/whisper-cli"]
+    for i in 0..lin_cands.len() {
+        if std.sys.Fs.exists(lin_cands[i]) catch { _ => false } {
+            return lin_cands[i].clone()
+        }
+    }
+    if find_homebrew_bin() is .Some(brew) {
+        let cmd = std.sys.Command {
+            program: brew.clone()
+            args: ["install", "whisper-cpp"]
+            cwd: ""
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 600000000000
+        }
+        let out = run_status_cancellable(cmd, .None, cancel) catch {
+            e => fail MediaError { message: "执行 brew install whisper-cpp 失败: $e" }
+        }
+        if out.cancelled {
+            fail MediaError { message: "已取消安装 whisper-cli" }
+        }
+        if out.exit_code == 0i32 {
+            return "/home/linuxbrew/.linuxbrew/bin/whisper-cli"
+        }
+    }
+    fail MediaError { message: "whisper.cpp 官方未提供 Linux 预编译包，建议直接选用内置 TinyASR，或自行编译后在设置中指定 whisper-cli 路径" }
+}

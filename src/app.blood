@@ -62,6 +62,11 @@ pub struct MediaTask {
     pub exported_path: str = ""
     pub progress: f32 = 0.0
     pub last_message: str = ""
+    pub override_asr_engine: str = ""
+    pub override_source_language: str = ""
+    pub override_target_language: str = ""
+    pub override_export_format: str = ""
+    pub override_bilingual_mode: str = ""
 }
 
 pub struct AppState {
@@ -86,7 +91,7 @@ pub struct AppState {
     pub installed_tinyasr_ids: Vec<str> = []
     pub windows_x64_resolved: str = ""
     pub prefer_cuda_release: bool = true
-    pub update_status: str = "当前版本 v2.1.4（点击检查更新）"
+    pub update_status: str = "当前版本 v2.2.0（点击检查更新）"
     pub update_notes: str = ""
     pub update_release_url: str = RELEASES_PAGE_URL
     pub update_asset: Option<UpdateAsset> = .None
@@ -115,6 +120,15 @@ pub struct AppState {
     pub shard_size_field: ui.TextField = ui.TextField { value: "40" }
     pub max_retries_field: ui.TextField = ui.TextField { value: "3" }
     pub custom_prompt_field: ui.TextField = ui.TextField {}
+    pub translation_cli_field: ui.TextField = ui.TextField {}
+    pub task_override_src_field: ui.TextField = ui.TextField {}
+    pub task_override_tgt_field: ui.TextField = ui.TextField {}
+    // Non-blocking background job state
+    pub busy: bool = false
+    pub busy_label: str = ""
+    pub pending_bg: Option<BgRequest> = .None
+    pub cancel_requested: bool = false
+    pub quit_requested: bool = false
 }
 
 pub enum Msg {
@@ -206,6 +220,18 @@ pub enum Msg {
     EditShardSize(ui.FieldChange)
     EditMaxRetries(ui.FieldChange)
     EditCustomPrompt(ui.FieldChange)
+    PollBackground
+    CancelBackground
+    SetTranslationBackend(str)
+    EditTranslationCli(ui.FieldChange)
+    InstallManagedTool(str)
+    SetTaskOverrideAsr(str)
+    SetTaskOverrideFormat(str)
+    SetTaskOverrideBilingual(str)
+    EditTaskOverrideSrc(ui.FieldChange)
+    EditTaskOverrideTgt(ui.FieldChange)
+    ApplyTaskOverrides
+    ResetTaskOverrides
 }
 
 fn parse_temperature_text(raw: str) -> f64 {
@@ -256,6 +282,7 @@ pub fn sync_fields_from_settings(mut state: AppState) {
     state.shard_size_field.set("${state.settings.translation_shard_size}")
     state.max_retries_field.set("${state.settings.max_retries}")
     state.custom_prompt_field.set(state.settings.custom_prompt)
+    state.translation_cli_field.set(state.settings.translation_cli_command)
 }
 
 pub fn sync_settings_from_fields(mut state: AppState) {
@@ -289,6 +316,8 @@ pub fn sync_settings_from_fields(mut state: AppState) {
         custom_prompt: state.custom_prompt_field.value.clone()
         locale: state.settings.locale.clone()
         ui_theme: state.settings.ui_theme.clone()
+        translation_backend: state.settings.translation_backend.clone()
+        translation_cli_command: state.translation_cli_field.value.clone()
     })
 }
 
@@ -618,9 +647,13 @@ fn sync_cue_editor(mut state: AppState) {
         state.cue_end_field.set("")
         state.cue_source_field.set("")
         state.cue_edit_field.set("")
+        state.task_override_src_field.set("")
+        state.task_override_tgt_field.set("")
         return
     }
     let task = state.tasks[state.selected_task]
+    state.task_override_src_field.set(task.override_source_language)
+    state.task_override_tgt_field.set(task.override_target_language)
     if state.selected_cue >= task.segments.len() {
         state.cue_start_field.set("")
         state.cue_end_field.set("")
@@ -641,8 +674,9 @@ fn export_task_to_dir(mut state: AppState, idx: u64) -> bool needs { std.sys.Fs 
         return false
     }
     let task = state.tasks[idx]
-    let fmt = export_format_from_str(state.settings.export_format)
-    let mode = bilingual_mode_from_str(state.settings.bilingual_mode)
+    let eff = resolve_task_settings(state.settings, task)
+    let fmt = export_format_from_str(eff.export_format)
+    let mode = bilingual_mode_from_str(eff.bilingual_mode)
     let ext = export_format_ext(fmt)
     let out_dir = effective_output_dir(task, state.settings)
     std.sys.Fs.make_dir_all(out_dir) catch { _ => () }
@@ -774,6 +808,152 @@ fn count_translated_cues(task: MediaTask) -> u64 {
         }
     }
     n
+}
+
+fn find_task_index_by_id(tasks: [MediaTask], task_id: u64) -> Option<u64> {
+    for i in 0..tasks.len() {
+        if tasks[i].id == task_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn queue_bg(mut state: AppState, label: str, move req: BgRequest) -> bool {
+    if state.busy {
+        push_log(mut state, "[worker] 已有后台任务正在运行（${state.busy_label}），请等待完成或先点击「停止当前任务」")
+        return false
+    }
+    state.busy = true
+    state.busy_label = label.clone()
+    state.cancel_requested = false
+    state.pending_bg = .Some(move req)
+    state.status_banner = "后台执行中: $label"
+    true
+}
+
+pub fn apply_bg_event(mut state: AppState, move ev: BgEvent) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match ev {
+        .Log(line) => {
+            push_log(mut state, "[bg] $line")
+        }
+        .Banner(line) => {
+            state.status_banner = line
+        }
+        .TaskStatusUpdate { task_id, status, progress, message } => {
+            if find_task_index_by_id(state.tasks, task_id) is .Some(idx) {
+                state.tasks[idx].status = status
+                state.tasks[idx].progress = progress
+                state.tasks[idx].last_message = message
+            }
+        }
+        .TaskTranscribed { task_id, segments, message } => {
+            if find_task_index_by_id(state.tasks, task_id) is .Some(idx) {
+                state.tasks[idx].segments = segments
+                state.tasks[idx].status = .Pending
+                state.tasks[idx].progress = 0.5
+                state.tasks[idx].last_message = message
+                if idx == state.selected_task {
+                    state.selected_cue = 0
+                    sync_cue_editor(mut state)
+                }
+                persist_tasks(mut state)
+            }
+        }
+        .TaskTranslated { task_id, translations, completed, partial, message } => {
+            if find_task_index_by_id(state.tasks, task_id) is .Some(idx) {
+                state.tasks[idx].translations = translations
+                if completed {
+                    state.tasks[idx].status = .Done
+                    state.tasks[idx].progress = 1.0
+                } else if partial {
+                    state.tasks[idx].status = .PartialResumable
+                    state.tasks[idx].progress = 0.75
+                } else {
+                    state.tasks[idx].status = .Failed
+                }
+                state.tasks[idx].last_message = message
+                if idx == state.selected_task {
+                    sync_cue_editor(mut state)
+                }
+                persist_tasks(mut state)
+            }
+        }
+        .TaskExported { task_id, exported_path, message } => {
+            if find_task_index_by_id(state.tasks, task_id) is .Some(idx) {
+                state.tasks[idx].exported_path = exported_path.clone()
+                state.tasks[idx].last_message = message
+                state.last_export_path = exported_path
+                persist_tasks(mut state)
+            }
+        }
+        .TaskFailed { task_id, message } => {
+            if find_task_index_by_id(state.tasks, task_id) is .Some(idx) {
+                state.tasks[idx].status = .Failed
+                state.tasks[idx].last_message = message
+                persist_tasks(mut state)
+            }
+        }
+        .WhisperModelInstalled { preset_id, dest_path, is_vad, message } => {
+            if is_vad {
+                state.settings.vad_model_path = dest_path.clone()
+                state.settings.enable_vad = true
+            } else {
+                state.settings.whisper_model_path = dest_path.clone()
+            }
+            sync_fields_from_settings(mut state)
+            persist_settings_quiet(mut state)
+            refresh_env_state(mut state)
+            push_log(mut state, "[model] $message")
+        }
+        .TinyAsrPackInstalled { pack_id, dir, message } => {
+            state.settings.tinyasr_model_dir = dir
+            sync_fields_from_settings(mut state)
+            persist_settings_quiet(mut state)
+            refresh_env_state(mut state)
+            push_log(mut state, "[tinyasr] $message")
+        }
+        .ToolInstalled { tool, bin_path, message } => {
+            if tool == "ffmpeg" {
+                state.settings.ffmpeg_path = bin_path
+            } else {
+                state.settings.whisper_bin_path = bin_path
+            }
+            sync_fields_from_settings(mut state)
+            persist_settings_quiet(mut state)
+            refresh_env_state(mut state)
+            push_log(mut state, "[tools] $message")
+        }
+        .WindowsWhisperResolved { text } => {
+            state.windows_x64_resolved = text
+        }
+        .TranslationTestResult { ok, message } => {
+            state.api_test_ok = ok
+            state.api_test_status = message.clone()
+            push_log(mut state, "[translate] $message")
+        }
+        .UpdateChecked { ok, has_new, status, notes, release_url, asset } => {
+            state.update_status = status.clone()
+            state.update_notes = notes
+            state.update_release_url = release_url
+            state.update_asset = asset
+            state.update_has_new = has_new
+            push_log(mut state, "[update] $status")
+        }
+        .UpdateInstallResult { ok, should_quit, status, message } => {
+            state.update_status = status
+            push_log(mut state, "[update] $message")
+            if should_quit {
+                state.quit_requested = true
+            }
+        }
+        .JobFinished { cancelled, summary } => {
+            state.busy = false
+            state.busy_label = ""
+            state.cancel_requested = false
+            push_log(mut state, if cancelled { "[stopped] $summary" } else { "[done] $summary" })
+        }
+    }
 }
 
 pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, HttpTransport, UpdateTransport } {
@@ -950,27 +1130,40 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             save_settings(state.settings_path, state.settings) catch { _ => () }
         }
         Msg.BatchTranscribe => {
-            let ran: u64 = 0
+            sync_settings_from_fields(mut state)
+            let batch: Vec<MediaTask> = []
             for i in 0..state.tasks.len() {
                 if state.tasks[i].selected {
-                    let ok = run_transcribe_for_task(mut state, i)
-                    if ok && state.settings.auto_start_next {
-                        run_translate_for_task(mut state, i)
-                    }
-                    ran += 1
+                    batch.push(state.tasks[i].clone())
                 }
             }
-            if ran == 0 { push_log(mut state, "[queue] 请先勾选需要转写的任务") }
+            if batch.is_empty() {
+                push_log(mut state, "[queue] 请先勾选需要转写的任务")
+            } else {
+                let ctx = capture_bg_context()
+                let req = if state.settings.auto_start_next {
+                    BgRequest.PipelineTasks { tasks: batch, settings: state.settings.clone(), ctx: ctx }
+                } else {
+                    BgRequest.TranscribeTasks { tasks: batch, settings: state.settings.clone(), ctx: ctx }
+                }
+                let _ = queue_bg(mut state, "批量并发转写", move req)
+            }
         }
         Msg.BatchTranslate => {
-            let ran: u64 = 0
+            let _ = commit_cue_edit(mut state, false)
+            sync_settings_from_fields(mut state)
+            let batch: Vec<MediaTask> = []
             for i in 0..state.tasks.len() {
                 if state.tasks[i].selected {
-                    run_translate_for_task(mut state, i)
-                    ran += 1
+                    batch.push(state.tasks[i].clone())
                 }
             }
-            if ran == 0 { push_log(mut state, "[queue] 请先勾选需要翻译的任务") }
+            if batch.is_empty() {
+                push_log(mut state, "[queue] 请先勾选需要翻译的任务")
+            } else {
+                let ctx = capture_bg_context()
+                let _ = queue_bg(mut state, "批量并发翻译", BgRequest.TranslateTasks { tasks: batch, settings: state.settings.clone(), ctx: ctx })
+            }
         }
         Msg.BatchExport => {
             let _ = commit_cue_edit(mut state, false)
@@ -998,16 +1191,39 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             push_log(mut state, "[queue] 已移除所选任务")
         }
         Msg.RunTaskFull(idx) => {
-            if run_transcribe_for_task(mut state, idx) {
-                run_translate_for_task(mut state, idx)
+            let _ = commit_cue_edit(mut state, false)
+            sync_settings_from_fields(mut state)
+            if idx < state.tasks.len() {
+                let ctx = capture_bg_context()
+                let _ = queue_bg(mut state, "一键转写与翻译 #${state.tasks[idx].id}", BgRequest.PipelineTasks {
+                    tasks: [state.tasks[idx].clone()]
+                    settings: state.settings.clone()
+                    ctx: ctx
+                })
             }
         }
         Msg.RunTaskTranscribe(idx) => {
-            let _ = run_transcribe_for_task(mut state, idx)
+            sync_settings_from_fields(mut state)
+            if idx < state.tasks.len() {
+                let ctx = capture_bg_context()
+                let _ = queue_bg(mut state, "转写任务 #${state.tasks[idx].id}", BgRequest.TranscribeTasks {
+                    tasks: [state.tasks[idx].clone()]
+                    settings: state.settings.clone()
+                    ctx: ctx
+                })
+            }
         }
         Msg.RunTaskTranslateResume(idx) => {
             let _ = commit_cue_edit(mut state, false)
-            run_translate_for_task(mut state, idx)
+            sync_settings_from_fields(mut state)
+            if idx < state.tasks.len() {
+                let ctx = capture_bg_context()
+                let _ = queue_bg(mut state, "翻译任务 #${state.tasks[idx].id}", BgRequest.TranslateTasks {
+                    tasks: [state.tasks[idx].clone()]
+                    settings: state.settings.clone()
+                    ctx: ctx
+                })
+            }
         }
         Msg.ClearTaskCheckpoint(idx) => {
             if idx < state.tasks.len() {
@@ -1186,110 +1402,46 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             push_log(mut state, "[settings] 已重新加载本地配置")
         }
         Msg.DownloadModelPreset(preset_id) => {
-            if find_model_preset(preset_id) is .Some(preset) {
-                let dir = parent_dir(state.settings_path) ?? "."
-                let dest = "$dir/models/${preset.file_name}"
-                push_log(mut state, "[download] 正在通过系统 curl 下载 ${preset.file_name} (${preset.size_mib} MiB)...")
-                let ok = try {
-                    download_file_via_curl(preset.url, dest)?
-                    true
-                } catch {
-                    e => { push_log(mut state, "[error] ${e.message}"); false }
-                }
-                if ok {
-                    if preset.id == "silero-vad-v6.2.0" {
-                        state.settings.vad_model_path = dest.clone()
-                        state.vad_model_field.set(dest.clone())
-                    } else {
-                        state.settings.whisper_model_path = dest.clone()
-                        state.whisper_model_field.set(dest.clone())
-                    }
-                    persist_settings_quiet(mut state)
-                    refresh_env_state(mut state)
-                    push_log(mut state, "[download] 模型已原子下载并绑定: $dest")
-                }
-            }
+            sync_settings_from_fields(mut state)
+            let ctx = capture_bg_context()
+            let _ = queue_bg(mut state, "下载 Whisper 模型 $preset_id", BgRequest.DownloadWhisperModel {
+                preset_id: preset_id
+                settings: state.settings.clone()
+                ctx: ctx
+            })
         }
         Msg.CheckTinyAsrBin => {
             sync_settings_from_fields(mut state)
-            state.tinyasr_bin_status = tinyasr_status_summary(state.settings.tinyasr_bin_path, state.settings.tinyasr_model_dir)
+            refresh_env_state(mut state)
             push_log(mut state, "[tinyasr] ${state.tinyasr_bin_status}")
         }
         Msg.DownloadTinyAsrPack(pack_id) => {
             sync_settings_from_fields(mut state)
-            let dir = if state.settings.tinyasr_model_dir.trim().is_empty() {
-                default_tinyasr_model_dir()
-            } else {
-                state.settings.tinyasr_model_dir.trim().clone()
-            }
-            push_log(mut state, "[tinyasr] 正在下载并校验 Telegram TinyASR 模型包 ($pack_id) -> $dir ...")
-            let installed_opt: Option<str> = try {
-                .Some(download_tinyasr_pack(pack_id, dir)?)
-            } catch {
-                e => { push_log(mut state, "[error] ${e.message}"); .None }
-            }
-            if installed_opt is .Some(installed) {
-                state.settings.tinyasr_model_dir = dir.clone()
-                state.tinyasr_model_dir_field.set(dir.clone())
-                persist_settings_quiet(mut state)
-                refresh_env_state(mut state)
-                push_log(mut state, "[tinyasr] 模型已就绪并通过 SHA-256 校验: $installed")
-            }
+            let ctx = capture_bg_context()
+            let _ = queue_bg(mut state, "下载 TinyASR 模型包 $pack_id", BgRequest.DownloadTinyAsrPack {
+                pack_id: pack_id
+                settings: state.settings.clone()
+                ctx: ctx
+            })
         }
         Msg.ResolveWindowsWhisper => {
-            push_log(mut state, "[whisper] 正在查询近期带 Windows x64 附件的 whisper.cpp 发布...")
-            let asset_opt: Option<ReleaseAsset> = try {
-                .Some(fetch_whisper_windows_x64_release(state.prefer_cuda_release)?)
-            } catch {
-                e => { push_log(mut state, "[error] ${e.message}"); .None }
-            }
-            if asset_opt is .Some(asset) {
-                state.windows_x64_resolved = "${asset.tag} / ${asset.name} -> ${asset.download_url}"
-                push_log(mut state, "[whisper] 已选定: ${asset.tag} (${asset.name})")
-            }
+            let _ = queue_bg(mut state, "解析 Windows x64 whisper.cpp 发行版", BgRequest.ResolveWindowsWhisper {
+                prefer_cuda: state.prefer_cuda_release
+            })
         }
         Msg.CheckForUpdate => {
-            push_log(mut state, "[update] 正在检查 GitHub Release 新版本...")
-            let res_opt: Option<UpdateCheckResult> = try {
-                .Some(check_for_update()?)
-            } catch {
-                e => {
-                    state.update_status = "检查更新失败: ${e.message}"
-                    push_log(mut state, "[error] ${e.message}")
-                    .None
-                }
-            }
-            if res_opt is .Some(res) {
-                state.update_has_new = res.has_update
-                state.update_notes = res.notes.clone()
-                state.update_release_url = res.release_url.clone()
-                state.update_asset = res.asset
-                if res.has_update {
-                    state.update_status = "发现新版本 v${res.latest_version}（当前 v${res.current_version}）"
-                } else {
-                    state.update_status = "已是最新版本 v${res.current_version}（远程 v${res.latest_version}）"
-                }
-                push_log(mut state, "[update] ${state.update_status}")
-            }
+            state.update_status = "正在检查更新..."
+            let _ = queue_bg(mut state, "检查应用更新", BgRequest.CheckUpdate)
         }
         Msg.OpenUpdatePage => {
-            let url = state.update_release_url.clone()
-            luma_desktop.open_url(url) catch {
-                e => { push_log(mut state, "[error] 打开下载页失败: $e"); return }
-            }
-            push_log(mut state, "[update] 已在浏览器打开: $url")
+            let target = if state.update_release_url.trim().is_empty() { RELEASES_PAGE_URL } else { state.update_release_url.clone() }
+            luma_desktop.open_url(target) catch { _ => () }
+            push_log(mut state, "[update] 已在浏览器打开发布页: $target")
         }
         Msg.DownloadLatestUpdate | Msg.InstallLatestUpdate => {
-            state.update_status = "正在检查新版本..."
-            push_log(mut state, "[update] 正在检查、下载并校验 SHA-256，然后安装并重启...")
-            let dir = parent_dir(state.settings_path) ?? "."
-            let outcome = download_install_and_relaunch("$dir/updates")
-            state.update_status = outcome.message.clone()
-            push_log(mut state, "[update] ${outcome.message}")
-            if outcome.should_exit {
-                state.update_status = "校验通过，正在安装并重启..."
-                std.sys.Process.exit(0)
-            }
+            state.update_status = "正在下载并校验更新包..."
+            let ctx = capture_bg_context()
+            let _ = queue_bg(mut state, "下载并安装应用更新", BgRequest.InstallUpdate { ctx: ctx })
         }
         Msg.ClearLogs => { state.logs = [] }
         Msg.EditManualMedia(ch) => { let _ = state.manual_media_field.apply_change(ch) }
@@ -1297,23 +1449,22 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
             state.task_filter = f
         }
         Msg.RetryFailed => {
-            let retried: u64 = 0
+            sync_settings_from_fields(mut state)
+            let batch: Vec<MediaTask> = []
             for i in 0..state.tasks.len() {
-                if state.tasks[i].status == .Failed {
-                    retried += 1
-                    if state.tasks[i].segments.is_empty() {
-                        if run_transcribe_for_task(mut state, i) {
-                            run_translate_for_task(mut state, i)
-                        }
-                    } else {
-                        run_translate_for_task(mut state, i)
-                    }
+                if state.tasks[i].status is .Failed || state.tasks[i].status is .PartialResumable {
+                    batch.push(state.tasks[i].clone())
                 }
             }
-            if retried == 0 {
-                push_log(mut state, "[queue] 当前没有失败的任务")
+            if batch.is_empty() {
+                push_log(mut state, "[queue] 当前没有失败或中断的任务需要重试")
             } else {
-                push_log(mut state, "[queue] 已重试 $retried 个失败任务")
+                let ctx = capture_bg_context()
+                let _ = queue_bg(mut state, "并发重试失败任务 (${batch.len()})", BgRequest.PipelineTasks {
+                    tasks: batch
+                    settings: state.settings.clone()
+                    ctx: ctx
+                })
             }
         }
         Msg.ShiftCueTimestamps(delta_ms) => {
@@ -1368,22 +1519,12 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
         }
         Msg.TestApiConnection => {
             sync_settings_from_fields(mut state)
-            push_log(mut state, "[api] 正在测试连接: ${chat_completions_url(state.settings.base_url, state.settings.base_url_is_complete)} ...")
-            let res_opt: Option<str> = try {
-                .Some(test_api_connection(state.settings)?)
-            } catch {
-                e => {
-                    state.api_test_ok = false
-                    state.api_test_status = e.message.clone()
-                    push_log(mut state, "[api] 连接测试失败: ${e.message}")
-                    .None
-                }
-            }
-            if res_opt is .Some(ok_msg) {
-                state.api_test_ok = true
-                state.api_test_status = ok_msg.clone()
-                push_log(mut state, "[api] 连接测试成功: $ok_msg")
-            }
+            state.api_test_status = "正在测试连接..."
+            let ctx = capture_bg_context()
+            let _ = queue_bg(mut state, "测试翻译连接", BgRequest.TestTranslation {
+                settings: state.settings.clone()
+                ctx: ctx
+            })
         }
         Msg.ToggleShowApiKey => {
             state.show_api_key = !state.show_api_key
@@ -1445,6 +1586,70 @@ pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host,
         Msg.EditShardSize(ch) => { let _ = state.shard_size_field.apply_change(ch) }
         Msg.EditMaxRetries(ch) => { let _ = state.max_retries_field.apply_change(ch) }
         Msg.EditCustomPrompt(ch) => { let _ = state.custom_prompt_field.apply_change(ch) }
+        Msg.PollBackground => {}
+        Msg.CancelBackground => {
+            if state.busy {
+                state.cancel_requested = true
+                state.status_banner = "正在停止当前任务..."
+                push_log(mut state, "[worker] 已请求停止当前后台任务")
+            }
+        }
+        Msg.SetTranslationBackend(b) => {
+            state.settings.translation_backend = normalize_translation_backend(b)
+            state.api_test_status = ""
+            persist_settings_quiet(mut state)
+        }
+        Msg.EditTranslationCli(ch) => { let _ = state.translation_cli_field.apply_change(ch) }
+        Msg.InstallManagedTool(tool) => {
+            sync_settings_from_fields(mut state)
+            let ctx = capture_bg_context()
+            let _ = queue_bg(mut state, "一键安装 $tool", BgRequest.InstallTool {
+                tool: tool
+                prefer_cuda: state.prefer_cuda_release
+                ctx: ctx
+            })
+        }
+        Msg.SetTaskOverrideAsr(v) => {
+            if state.selected_task < state.tasks.len() {
+                state.tasks[state.selected_task].override_asr_engine = v.trim().clone()
+                persist_tasks(mut state)
+            }
+        }
+        Msg.SetTaskOverrideFormat(v) => {
+            if state.selected_task < state.tasks.len() {
+                state.tasks[state.selected_task].override_export_format = v.trim().clone()
+                persist_tasks(mut state)
+            }
+        }
+        Msg.SetTaskOverrideBilingual(v) => {
+            if state.selected_task < state.tasks.len() {
+                state.tasks[state.selected_task].override_bilingual_mode = v.trim().clone()
+                persist_tasks(mut state)
+            }
+        }
+        Msg.EditTaskOverrideSrc(ch) => { let _ = state.task_override_src_field.apply_change(ch) }
+        Msg.EditTaskOverrideTgt(ch) => { let _ = state.task_override_tgt_field.apply_change(ch) }
+        Msg.ApplyTaskOverrides => {
+            if state.selected_task < state.tasks.len() {
+                state.tasks[state.selected_task].override_source_language = state.task_override_src_field.value.trim().clone()
+                state.tasks[state.selected_task].override_target_language = state.task_override_tgt_field.value.trim().clone()
+                persist_tasks(mut state)
+                push_log(mut state, "[task] 已保存任务 #${state.tasks[state.selected_task].id} 的独立参数覆盖")
+            }
+        }
+        Msg.ResetTaskOverrides => {
+            if state.selected_task < state.tasks.len() {
+                state.tasks[state.selected_task].override_asr_engine = ""
+                state.tasks[state.selected_task].override_source_language = ""
+                state.tasks[state.selected_task].override_target_language = ""
+                state.tasks[state.selected_task].override_export_format = ""
+                state.tasks[state.selected_task].override_bilingual_mode = ""
+                state.task_override_src_field.set("")
+                state.task_override_tgt_field.set("")
+                persist_tasks(mut state)
+                push_log(mut state, "[task] 已重置任务 #${state.tasks[state.selected_task].id} 参数为跟随全局设置")
+            }
+        }
     }
 }
 
@@ -1560,10 +1765,18 @@ pub fn draw_app(state: AppState, mut v: ui.View<Msg>) {
                 }
             }
 
-            // Compact bottom status bar
-            v.row("statusbar", ui.Box { w: .Fill, gap: 8.0, align: .Center, style: statusbar_st }.with_pad_xy(10.0, 6.0)) { mut v =>
-                luma_badge(mut v, "st-ver", "Luma v$APP_VERSION", pal.accent_bg, pal.accent_ink, pal.primary)
-                v.text("status-text", state.status_banner, muted_st)
+            // Compact bottom status bar with live background progress & Stop button
+            v.row("statusbar", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween, style: statusbar_st }.with_pad_xy(10.0, 6.0)) { mut v =>
+                v.row("st-left", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    luma_badge(mut v, "st-ver", "Luma v$APP_VERSION", pal.accent_bg, pal.accent_ink, pal.primary)
+                    if state.busy {
+                        luma_badge(mut v, "st-busy", "${tr(loc, "运行中", "Running")} · ${state.busy_label}", pal.warn_bg, pal.warn, pal.warn)
+                    }
+                    v.text("status-text", state.status_banner, muted_st)
+                }
+                if state.busy {
+                    luma_btn_danger(mut v, "btn-stop-bg", tr(loc, "停止当前任务", "Stop Job"), pal, Msg.CancelBackground)
+                }
             }
         }
     }
@@ -1872,6 +2085,51 @@ fn draw_subtitles_tab(state: AppState, mut v: ui.View<Msg>, pal: LumaPalette, lo
         }
     }
 
+    // Per-Task Independent Config Overrides Card (matching Tauri task-detail-config.tsx)
+    luma_card_titled(
+        mut v,
+        "task-override-card",
+        tr(loc, "单任务独立参数覆盖（留空则跟随全局设置）", "Per-Task Config Overrides (blank = follow global)"),
+        tr(loc, "可为当前任务单独指定识别引擎、源/目标语言与导出格式，持久化保存于 tasks.json", "Override ASR engine, languages, and export format for this task only"),
+        pal,
+    ) { mut v =>
+        v.row("ov-asr-row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.text("ov-asr-lbl", "${tr(loc, "识别引擎", "ASR Engine")}:", muted_st)
+            let ov_a = task.override_asr_engine.trim().lower()
+            luma_btn_pill(mut v, "ov-a-g", tr(loc, "跟随全局", "Global"), ov_a.is_empty(), pal, Msg.SetTaskOverrideAsr(""))
+            luma_btn_pill(mut v, "ov-a-w", "Whisper", ov_a == "whisper", pal, Msg.SetTaskOverrideAsr("whisper"))
+            luma_btn_pill(mut v, "ov-a-t", "TinyASR", ov_a == "tinyasr", pal, Msg.SetTaskOverrideAsr("tinyasr"))
+        }
+        v.row("ov-fmt-row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.text("ov-fmt-lbl", "${tr(loc, "导出格式", "Format")}:", muted_st)
+            let ov_f = task.override_export_format.trim().lower()
+            luma_btn_pill(mut v, "ov-f-g", tr(loc, "跟随全局", "Global"), ov_f.is_empty(), pal, Msg.SetTaskOverrideFormat(""))
+            luma_btn_pill(mut v, "ov-f-srt", "SRT", ov_f == "srt", pal, Msg.SetTaskOverrideFormat("srt"))
+            luma_btn_pill(mut v, "ov-f-vtt", "VTT", ov_f == "vtt", pal, Msg.SetTaskOverrideFormat("vtt"))
+            luma_btn_pill(mut v, "ov-f-ass", "ASS", ov_f == "ass", pal, Msg.SetTaskOverrideFormat("ass"))
+        }
+        v.row("ov-bi-row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.text("ov-bi-lbl", "${tr(loc, "双语模式", "Bilingual")}:", muted_st)
+            let ov_b = task.override_bilingual_mode.trim().lower()
+            luma_btn_pill(mut v, "ov-b-g", tr(loc, "跟随全局", "Global"), ov_b.is_empty(), pal, Msg.SetTaskOverrideBilingual(""))
+            luma_btn_pill(mut v, "ov-b-tr", tr(loc, "仅译文", "Translated"), ov_b == "translated_only", pal, Msg.SetTaskOverrideBilingual("translated_only"))
+            luma_btn_pill(mut v, "ov-b-tt", tr(loc, "双语(译上)", "Bi (Tr Top)"), ov_b == "bilingual_translated_first", pal, Msg.SetTaskOverrideBilingual("bilingual_translated_first"))
+            luma_btn_pill(mut v, "ov-b-so", tr(loc, "双语(原上)", "Bi (Src Top)"), ov_b == "bilingual_source_first", pal, Msg.SetTaskOverrideBilingual("bilingual_source_first"))
+            luma_btn_pill(mut v, "ov-b-or", tr(loc, "仅原文", "Original"), ov_b == "original_only", pal, Msg.SetTaskOverrideBilingual("original_only"))
+        }
+        let ov_cols: [ui.GridTrack; 2] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }]
+        v.grid("ov-lang-grid", ui.Box { w: .Fill, gap: 10.0 }, ov_cols) { mut v =>
+            luma_field(mut v, "f-ov-src", tr(loc, "源语言覆盖（留空跟随全局）", "Source Lang Override (blank = global)"), state.task_override_src_field, pal) { move ch => Msg.EditTaskOverrideSrc(ch) }
+            luma_field(mut v, "f-ov-tgt", tr(loc, "目标语言覆盖（留空跟随全局）", "Target Lang Override (blank = global)"), state.task_override_tgt_field, pal) { move ch => Msg.EditTaskOverrideTgt(ch) }
+        }
+        v.row("ov-acts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            luma_btn_secondary(mut v, "btn-ov-save", tr(loc, "保存单任务语言覆盖", "Save Task Overrides"), pal, Msg.ApplyTaskOverrides)
+            if task_has_overrides(task) {
+                luma_btn_secondary(mut v, "btn-ov-reset", tr(loc, "重置为跟随全局", "Reset to Global"), pal, Msg.ResetTaskOverrides)
+            }
+        }
+    }
+
     // Dual-field Cue Editor Card (Timestamps + Source Text + Translated Text + Global Time Shift)
     luma_card_titled(
         mut v,
@@ -2037,6 +2295,17 @@ fn draw_settings_tab(state: AppState, mut v: ui.View<Msg>, pal: LumaPalette, loc
         tr(loc, "支持一键套用主流服务预设、测试连接连通性，以及分片断点续翻", "One-click provider presets, live connection test, and shard checkpoint resume"),
         pal,
     ) { mut v =>
+        // Translation Backend Toggle (OpenAI HTTP API vs External CLI)
+        let is_cli_backend = normalize_translation_backend(state.settings.translation_backend) == "cli"
+        v.row("tr-backend-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text("tr-backend-lbl", "${tr(loc, "翻译后端", "Backend")}:", muted_st)
+            luma_btn_pill(mut v, "tb-http", tr(loc, "OpenAI 兼容 API", "OpenAI HTTP API"), !is_cli_backend, pal, Msg.SetTranslationBackend("http"))
+            luma_btn_pill(mut v, "tb-cli", tr(loc, "外部 CLI 翻译", "External CLI"), is_cli_backend, pal, Msg.SetTranslationBackend("cli"))
+        }
+        if is_cli_backend {
+            luma_field(mut v, "f-tr-cli", tr(loc, "外部 CLI 翻译命令（通过 stdin 或 {prompt_file} 传入提示词，stdout 输出译文 JSON）", "External CLI Command (reads prompt via stdin or {prompt_file}, prints JSON to stdout)"), state.translation_cli_field, pal) { move ch => Msg.EditTranslationCli(ch) }
+            v.text("tr-cli-hint", tr(loc, "示例：codex exec -  /  claude -p  /  ollama run qwen2.5  /  python3 my_translate.py {prompt_file}", "Examples: codex exec - / claude -p / ollama run qwen2.5 / script {prompt_file}"), muted_st)
+        }
         // Provider Presets Row
         let presets = llm_provider_presets()
         v.row("prov-presets", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
@@ -2155,6 +2424,8 @@ fn draw_models_tab(state: AppState, mut v: ui.View<Msg>, pal: LumaPalette, loc: 
         draw_env_row(mut v, "env-tavad", tr(loc, "TinyASR 模型 / VAD", "TinyASR Models / VAD"), env.tinyasr_vad_ok && env.tinyasr_packs_installed > 0, ta_det, pal, loc)
         v.row("env-acts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             luma_btn_secondary(mut v, "btn-env-refresh", tr(loc, "重新检测环境", "Re-check Environment"), pal, Msg.RefreshEnvironment)
+            luma_btn_primary(mut v, "btn-inst-ff", tr(loc, "一键安装 ffmpeg", "Install ffmpeg"), pal, Msg.InstallManagedTool("ffmpeg"))
+            luma_btn_primary(mut v, "btn-inst-wb", tr(loc, "一键安装 whisper-cli", "Install whisper-cli"), pal, Msg.InstallManagedTool("whisper-cli"))
         }
     }
 
@@ -2248,14 +2519,67 @@ fn draw_logs_tab(state: AppState, mut v: ui.View<Msg>, pal: LumaPalette, loc: st
     }
 }
 
-pub fn run_gui() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost, luma_desktop.Host, HttpTransport, UpdateTransport } {
+pub fn run_gui() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, luma_desktop.Host, HttpTransport, UpdateTransport } {
     let state = init_app_state()
-    ui.app.run(
-        "Luma Subtitle",
-        1120.0,
-        760.0,
-        move state,
-        draw_app,
-        { mut s, move msg, mut _cmds => handle_msg(mut s, move msg) },
-    )
+    {
+        let req_ch = std.sync.Channel.unbounded<BgRequest>()
+        let evt_ch = std.sync.Channel.unbounded<BgEvent>()
+        let cancel_flag = std.sync.Shared.new_atomic(0u32)
+        let exit_code: u8 = 0
+        req_ch.with_receiver({ req_rx =>
+            let evt_sink = evt_ch.sink()
+            scope {
+                let worker = fork {
+                    run_bg_worker_loop(req_rx, evt_sink, cancel_flag)
+                }
+                exit_code = ui.app.run(
+                    "Luma Subtitle",
+                    1120.0,
+                    760.0,
+                    move state,
+                    draw_app,
+                    { mut s, move msg, mut cmds =>
+                        if msg is Msg.PollBackground {
+                            let drained = true
+                            while drained {
+                                match evt_ch.try_recv() {
+                                    .Ok(ev) => apply_bg_event(mut s, move ev)
+                                    .Err(_) => { drained = false }
+                                }
+                            }
+                            if s.quit_requested {
+                                cmds.quit()
+                            } else if s.busy {
+                                cmds.after(std.time.millis(80), Msg.PollBackground)
+                            }
+                        } else {
+                            handle_msg(mut s, move msg)
+                            if s.cancel_requested {
+                                s.cancel_requested = false
+                                cancel_flag_set(cancel_flag)
+                            }
+                            let pending = std.mem.replace(mut s.pending_bg, .None)
+                            if pending is .Some(req) {
+                                cancel_flag_reset(cancel_flag)
+                                let _ = req_ch.try_send(move req)
+                                cmds.after(std.time.millis(80), Msg.PollBackground)
+                            }
+                            if s.quit_requested {
+                                cmds.quit()
+                            }
+                        }
+                    },
+                )
+                cancel_flag_set(cancel_flag)
+                let _ = req_ch.try_send(BgRequest.Shutdown)
+                req_ch.close()
+                std.tasks.Task.join_ok(move worker)
+            }
+            std.sync.Sink.release(move evt_sink)
+        })
+        std.sync.Channel.release(move req_ch)
+        std.sync.Channel.release(move evt_ch)
+        std.sync.Shared.release_atomic(move cancel_flag)
+        exit_code
+    }
 }

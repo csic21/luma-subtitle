@@ -1,12 +1,10 @@
 namespace luma_subtitle
 
-// Windows child-process hygiene.
-//
-// luma_subtitle.exe is a GUI subsystem binary, so Windows would create a fresh console
-// window for every console child (curl, ffmpeg, whisper-cli, gzip, tinyasr-cli).
-// Blood cannot pass CREATE_NO_WINDOW, so on Windows children are launched through the
-// GUI subsystem helper `luma-nowindow.exe` installed next to the app, which starts the
-// real program with CREATE_NO_WINDOW and forwards stdin/stdout/stderr and the exit code.
+// Windows subprocess console-suppression helper.
+// When packaged for Windows (GUI subsystem), `luma-nowindow.exe` sits next to
+// `luma_subtitle.exe` and spawns child tools (ffmpeg, whisper-cli, tinyasr-cli,
+// curl, powershell) with `CREATE_NO_WINDOW` while forwarding stdin/stdout/stderr
+// and exit codes transparently.
 // On macOS/Linux, and when the helper is not present (e.g. `blood run` from a checkout),
 // commands run unchanged.
 
@@ -65,4 +63,128 @@ pub fn wrap_with_helper(helper: str, move cmd: std.sys.Command) -> std.sys.Comma
 /// Run a command (capturing output) without flashing a console window on Windows.
 pub fn run_status_hidden(move cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Process.run_status(no_console_command(cmd))?
+}
+
+/// Cooperative cancellation flag helpers backed by Shared<Atomic<u32>>.
+pub fn cancel_flag_is_set(flag: std.sync.Shared<std.sync.Atomic<u32>>) -> bool {
+    flag.with({ a => a.load(.SeqCst) }) != 0u32
+}
+
+pub fn cancel_flag_set(flag: std.sync.Shared<std.sync.Atomic<u32>>) {
+    flag.with({ a => a.store(1u32, .SeqCst) })
+}
+
+pub fn cancel_flag_reset(flag: std.sync.Shared<std.sync.Atomic<u32>>) {
+    flag.with({ a => a.store(0u32, .SeqCst) })
+}
+
+@derive(std.Eq, std.Show)
+pub struct CancellableOutput {
+    pub cancelled: bool
+    pub exit_code: i32
+    pub stdout: str
+    pub stderr: str
+}
+
+fn exit_code_of(exit: std.sys.Exit) -> i32 {
+    match exit {
+        .Code(c) => c.to_i32()
+        .Signal(s) => 128i32 + s.to_i32()
+        _ => 1i32
+    }
+}
+
+/// Run a command without flashing a console window on Windows, supporting optional stdin text
+/// and cooperative cancellation (aborting the child process cleanly if cancelled).
+/// Run a command with optional stdin text (no console flash on Windows, non-cancellable).
+pub fn run_status_stdin(
+    move cmd: std.sys.Command,
+    stdin_text: Option<str>,
+) -> CancellableOutput needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let dummy = std.sync.Shared.new_atomic(0u32)
+    defer { std.sync.Shared.release_atomic(move dummy) }
+    run_status_cancellable(move cmd, stdin_text, dummy)?
+}
+
+pub fn run_status_cancellable(
+    move cmd: std.sys.Command,
+    stdin_text: Option<str>,
+    cancel: std.sync.Shared<std.sync.Atomic<u32>>,
+) -> CancellableOutput needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    if cancel_flag_is_set(cancel) {
+        return CancellableOutput { cancelled: true, exit_code: 130, stdout: "", stderr: "Cancelled" }
+    }
+    let wrapped = no_console_command(move cmd)
+    let child = std.sys.spawn_io(wrapped, std.sys.SpawnOptions.piped())?
+    if stdin_text is .Some(txt) {
+        if !txt.is_empty() {
+            child.write_all(std.bytes.of_str(txt).view_of()) catch { _ => () }
+        }
+    }
+    child.close_stdin()
+
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let finished_exit: Option<std.sys.Exit> = .None
+
+    while finished_exit is .None {
+        if cancel_flag_is_set(cancel) {
+                child.abort()
+                return CancellableOutput {
+                    cancelled: true
+                    exit_code: 130
+                    stdout: std.text.from_utf8_lossy(out_buf.view_of())
+                stderr: std.text.from_utf8_lossy(err_buf.view_of())
+            }
+        }
+        chunk.clear()
+        let n_out = child.read_stdout_within(mut chunk, 40_000_000u64) catch { _ => 0u64 }
+        if n_out > 0u64 {
+            out_buf.push_bytes(chunk.view_of())
+        }
+        chunk.clear()
+        let n_err = child.read_stderr_within(mut chunk, 10_000_000u64) catch { _ => 0u64 }
+        if n_err > 0u64 {
+            err_buf.push_bytes(chunk.view_of())
+        }
+        let waited = child.try_wait() catch { _ => .None }
+        if waited is .Some(ex) {
+            finished_exit = .Some(ex)
+        }
+    }
+
+    // Drain any remaining buffered pipe output after child exit.
+    let drain_guard: u64 = 0
+    while drain_guard < 256u64 {
+        drain_guard += 1
+        chunk.clear()
+        let n1 = child.read_stdout_within(mut chunk, 5_000_000u64) catch { _ => 0u64 }
+        if n1 > 0u64 {
+            out_buf.push_bytes(chunk.view_of())
+        }
+        chunk.clear()
+        let n2 = child.read_stderr_within(mut chunk, 5_000_000u64) catch { _ => 0u64 }
+        if n2 > 0u64 {
+            err_buf.push_bytes(chunk.view_of())
+        }
+        if n1 == 0u64 && n2 == 0u64 {
+            break
+        }
+    }
+
+    let final_exit = match finished_exit {
+        .Some(ex) => {
+            let _ = child.close_exit() catch { _ => ex }
+            ex
+        }
+        .None => child.close_exit()?
+    }
+
+    CancellableOutput {
+        cancelled: false
+        exit_code: exit_code_of(final_exit)
+        stdout: std.text.from_utf8_lossy(out_buf.view_of())
+        stderr: std.text.from_utf8_lossy(err_buf.view_of())
+    }
 }

@@ -26,7 +26,7 @@ pub struct TranslationOutcome {
 
 /// Swappable HTTP POST transport so production uses system `curl` (audited OS TLS,
 /// avoiding Blood pre-alpha `pkg/tls`) while unit tests inject deterministic mock responses.
-pub service HttpTransport default CurlTransport {
+pub shareable service HttpTransport default CurlTransport {
     fn post_json(url: str, api_key: str, body_json: str) -> str fails { TranslateError }
 }
 
@@ -82,28 +82,21 @@ pub fn parse_curl_http_response(raw_stdout: str) -> str fails { TranslateError }
     fail TranslateError { message: "翻译 API 返回 HTTP $code: $snippet" }
 }
 
-pub layer CurlTransport: HttpTransport needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub layer CurlTransport: HttpTransport needs { std.sys.Process, std.sys.Fs } {
     fn post_json(url: str, api_key: str, body_json: str) -> str fails { TranslateError } {
-        let tmp_req = "${temp_dir()}/luma-subtitle-req-${std.sys.Process.pid()}.json"
-        std.sys.Fs.write_atomic(tmp_req, std.bytes.of_str(body_json).view_of()) catch {
-            e => fail TranslateError { message: "写入临时请求体失败: $e" }
-        }
-        defer {
-            std.sys.Fs.remove(tmp_req) catch { _ => () }
-        }
         let args: Vec<str> = [
             "-sS",
-            "--max-time", "180",
-            "-w", "\n%{http_code}",
             "-X", "POST",
+            "--max-time", "120",
             "-H", "Content-Type: application/json",
+            "-w", "\n%{http_code}",
         ]
         if !api_key.trim().is_empty() {
             args.push("-H")
             args.push("Authorization: Bearer ${api_key.trim()}")
         }
         args.push("--data-binary")
-        args.push("@$tmp_req")
+        args.push("@-")
         args.push(url.clone())
         let cmd = std.sys.Command {
             program: "curl"
@@ -111,18 +104,19 @@ pub layer CurlTransport: HttpTransport needs { std.sys.Process, std.sys.Fs, std.
             cwd: ""
             stdout: .Capture
             stderr: .Capture
-            timeout_ns: 185000000000
+            timeout_ns: 130000000000
         }
-        let out = run_status_hidden(cmd) catch {
-            e => fail TranslateError { message: "启动 curl 请求翻译接口失败: $e" }
+        let out = run_status_stdin(cmd, .Some(body_json.clone())) catch {
+            e => fail TranslateError { message: "调用 curl 请求翻译 API 失败: $e" }
         }
-        match out.status {
-            .Code(0) => parse_curl_http_response(out.stdout)?
-            _ => {
-                let err_msg = sanitize_error_snippet(out.stderr, 240)
-                fail TranslateError { message: "翻译 API 网络请求失败: $err_msg" }
+        if out.exit_code != 0i32 {
+            let err_snip = sanitize_error_snippet(out.stderr, 240)
+            if err_snip.is_empty() {
+                fail TranslateError { message: "网络请求翻译 API 失败（curl 退出码 ${out.exit_code}）" }
             }
+            fail TranslateError { message: "网络请求翻译 API 失败: $err_snip" }
         }
+        parse_curl_http_response(out.stdout)?
     }
 }
 
@@ -350,17 +344,49 @@ pub fn parse_translation_response(
     let content = content_cur.as_str() catch {
         e => fail TranslateError { message: "读取 message.content 失败: ${e.format()}" }
     }
+    parse_translation_content(content, expected_ids)?
+}
+
+pub fn parse_translation_content(
+    content: str,
+    expected_ids: [u64],
+) -> Vec<TranslatedSegment> fails { TranslateError } {
     let cleaned = strip_think_and_fences(content)
-    let payload = std.json.decode<ItemsPayload>(cleaned) catch {
-        e => fail TranslateError { message: "解析译文 JSON 失败: ${e.format()}" }
+    let probe = content.trim()
+    let arr_at = probe.find("[") catch { _ => probe.len() }
+    let obj_at = probe.find("{") catch { _ => probe.len() }
+    let looks_like_array = arr_at < probe.len() && arr_at < obj_at
+    let items: Vec<TranslatedSegment> = if looks_like_array {
+        let last_arr = probe.len()
+        let k = probe.len()
+        while k > arr_at {
+            k -= 1
+            if probe.byte(k) == ']' {
+                last_arr = k
+                break
+            }
+        }
+        let slice = if last_arr > arr_at { probe[arr_at..(last_arr + 1)].clone() } else { probe.clone() }
+        std.json.decode<Vec<TranslatedSegment>>(slice) catch {
+            e => fail TranslateError { message: "解析译文 JSON 数组失败: ${e.format()}" }
+        }
+    } else if cleaned.starts_with("[") {
+        std.json.decode<Vec<TranslatedSegment>>(cleaned) catch {
+            e => fail TranslateError { message: "解析译文 JSON 数组失败: ${e.format()}" }
+        }
+    } else {
+        let payload = std.json.decode<ItemsPayload>(cleaned) catch {
+            e => fail TranslateError { message: "解析译文 JSON 失败: ${e.format()}" }
+        }
+        payload.items
     }
     let result: Vec<TranslatedSegment> = []
     for i in 0..expected_ids.len() {
         let want_id = expected_ids[i]
         let found: Option<str> = .None
-        for j in 0..payload.items.len() {
-            if payload.items[j].id == want_id && !payload.items[j].text.trim().is_empty() {
-                found = .Some(normalize_subtitle_text(payload.items[j].text))
+        for j in 0..items.len() {
+            if items[j].id == want_id && !items[j].text.trim().is_empty() {
+                found = .Some(normalize_subtitle_text(items[j].text))
                 break
             }
         }
@@ -370,6 +396,159 @@ pub fn parse_translation_response(
         result.push(TranslatedSegment { id: want_id, text: text })
     }
     result
+}
+
+pub fn parse_cli_translation_response(
+    raw_stdout: str,
+    expected_ids: [u64],
+) -> Vec<TranslatedSegment> fails { TranslateError } {
+    let trimmed = raw_stdout.trim()
+    if trimmed.is_empty() {
+        fail TranslateError { message: "外部 CLI 翻译返回为空" }
+    }
+    let as_openai: Option<Vec<TranslatedSegment>> = try {
+        .Some(parse_translation_response(trimmed, expected_ids)?)
+    } catch {
+        _ => .None
+    }
+    if as_openai is .Some(res) {
+        return res
+    }
+    parse_translation_content(trimmed, expected_ids)?
+}
+
+/// Shell-like quote-aware argument splitter for external CLI translation commands.
+pub fn split_cli_command_args(cmdline: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let in_single = false
+    let in_double = false
+    let has_token = false
+    let i: u64 = 0
+    while i < cmdline.len() {
+        let b = cmdline.byte(i)
+        if !in_single && !in_double && (b == ' ' || b == '\t' || b == '\r' || b == '\n') {
+            if has_token {
+                out.push(cur.clone())
+                cur = ""
+                has_token = false
+            }
+            i += 1
+            continue
+        }
+        if !in_double && b == '\'' {
+            in_single = !in_single
+            has_token = true
+            i += 1
+            continue
+        }
+        if !in_single && b == '"' {
+            in_double = !in_double
+            has_token = true
+            i += 1
+            continue
+        }
+        cur.push(cmdline[i..(i + 1)])
+        has_token = true
+        i += 1
+    }
+    if has_token {
+        out.push(cur)
+    }
+    out
+}
+
+pub fn build_cli_translation_prompt(
+    settings: Settings,
+    shard: [SubtitleSegment],
+    shard_index: u64,
+    total_shards: u64,
+) -> str {
+    let sys = translation_system_prompt_for(settings.custom_prompt)
+    let user = build_shard_user_prompt(settings.target_language, shard, shard_index, total_shards)
+    "$sys\n\n$user\n"
+}
+
+fn replace_placeholder(s: str, needle: str, replacement: str) -> str {
+    let nlen = needle.len()
+    if nlen == 0 || s.len() < nlen {
+        return s.clone()
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if i + nlen <= s.len() && s[i..(i + nlen)] == needle {
+            out.push(replacement)
+            i += nlen
+        } else {
+            out.push(s[i..(i + 1)])
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn run_cli_translation(
+    command_line: str,
+    prompt_text: str,
+    tmp_dir: str,
+    cancel: std.sync.Shared<std.sync.Atomic<u32>>,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { TranslateError } {
+    let parts = split_cli_command_args(command_line.trim())
+    if parts.is_empty() {
+        fail TranslateError { message: "外部 CLI 翻译命令不能为空" }
+    }
+    let program = parts[0].clone()
+    let uses_prompt_file = false
+    for i in 1..parts.len() {
+        if parts[i].contains("{prompt_file}") {
+            uses_prompt_file = true
+            break
+        }
+    }
+    let base_tmp = if tmp_dir.trim().is_empty() { "." } else { strip_trailing_slashes(tmp_dir) }
+    let tmp_prompt = "$base_tmp/luma-cli-prompt-${std.sys.Process.pid()}-${std.tasks.job_id()}.txt"
+    if uses_prompt_file {
+        std.sys.Fs.write_atomic(tmp_prompt, std.bytes.of_str(prompt_text).view_of()) catch {
+            e => fail TranslateError { message: "写入 CLI 提示词临时文件失败: $e" }
+        }
+    }
+    defer {
+        if uses_prompt_file {
+            std.sys.Fs.remove(tmp_prompt) catch { _ => () }
+        }
+    }
+    let args: Vec<str> = []
+    for i in 1..parts.len() {
+        if uses_prompt_file {
+            args.push(replace_placeholder(parts[i], "{prompt_file}", tmp_prompt))
+        } else {
+            args.push(parts[i].clone())
+        }
+    }
+    let stdin_opt: Option<str> = if uses_prompt_file { .None } else { .Some(prompt_text.clone()) }
+    let cmd = std.sys.Command {
+        program: program.clone()
+        args: args
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 240000000000
+    }
+    let res = run_status_cancellable(cmd, stdin_opt, cancel) catch {
+        e => fail TranslateError { message: "无法启动外部 CLI 翻译命令 ($program): $e" }
+    }
+    if res.cancelled {
+        fail TranslateError { message: "已取消翻译任务" }
+    }
+    if res.exit_code != 0i32 {
+        let err_snip = sanitize_error_snippet(res.stderr, 240)
+        if err_snip.is_empty() {
+            fail TranslateError { message: "外部 CLI 翻译失败（退出码 ${res.exit_code}）" }
+        }
+        fail TranslateError { message: "外部 CLI 翻译失败（退出码 ${res.exit_code}）: $err_snip" }
+    }
+    res.stdout
 }
 
 fn merge_translations(mut acc: Vec<TranslatedSegment>, incoming: [TranslatedSegment]) {
@@ -398,6 +577,7 @@ pub fn translate_with_resume(
     settings: Settings,
     checkpoint_path: str,
 ) -> TranslationOutcome needs { HttpTransport, std.sys.Fs, std.sys.Clock } {
+
     let norm = normalize_settings(settings)
     let fp = source_fingerprint(segments)
     let done = load_checkpoint(checkpoint_path, norm.target_language, fp)
@@ -507,4 +687,168 @@ pub fn test_api_connection(settings: Settings) -> str needs { HttpTransport } fa
         fail TranslateError { message: "API 返回了空的 choices" }
     }
     "OK · ${norm.model}"
+}
+
+
+/// Full-featured sharded translator supporting both HTTP and external CLI backends
+/// plus cooperative cancellation between shards and inside subprocesses.
+pub fn translate_with_resume_ex(
+    segments: [SubtitleSegment],
+    settings: Settings,
+    checkpoint_path: str,
+    tmp_dir: str,
+    cancel: std.sync.Shared<std.sync.Atomic<u32>>,
+) -> TranslationOutcome needs { HttpTransport, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let norm = normalize_settings(settings)
+    let fp = source_fingerprint(segments)
+    let done = load_checkpoint(checkpoint_path, norm.target_language, fp)
+    let resumed_count = done.len()
+    let warnings: Vec<str> = []
+    let pending = remaining_segments(segments, done)
+    if pending.is_empty() {
+        return TranslationOutcome {
+            translations: done
+            total_segments: segments.len()
+            completed_segments: segments.len()
+            resumed_from_checkpoint: resumed_count
+            completed: true
+            error_message: .None
+            warnings: warnings
+        }
+    }
+    let is_cli = normalize_translation_backend(norm.translation_backend) == "cli"
+    let url = chat_completions_url(norm.base_url, norm.base_url_is_complete)
+    let shards = shard_segments(pending, norm.translation_shard_size)
+    let total_shards = shards.len()
+    let max_attempts = if norm.max_retries < 1 { 1 } else { norm.max_retries }
+    for s_idx in 0..total_shards {
+        if cancel_flag_is_set(cancel) {
+                return TranslationOutcome {
+                    translations: done
+                    total_segments: segments.len()
+                    completed_segments: done.len()
+                    resumed_from_checkpoint: resumed_count
+                    completed: false
+                    error_message: .Some("已取消翻译（已保存 ${done.len()}/${segments.len()} 条断点，可随时续翻）")
+                warnings: warnings
+            }
+        }
+        let shard = shards[s_idx]
+        let expected_ids: Vec<u64> = []
+        for k in 0..shard.len() {
+            expected_ids.push(shard[k].id)
+        }
+        let attempt: u64 = 0
+        let shard_ok = false
+        let last_err = ""
+        while attempt < max_attempts && !shard_ok {
+            if cancel_flag_is_set(cancel) {
+                    return TranslationOutcome {
+                        translations: done
+                        total_segments: segments.len()
+                        completed_segments: done.len()
+                        resumed_from_checkpoint: resumed_count
+                        completed: false
+                        error_message: .Some("已取消翻译（已保存 ${done.len()}/${segments.len()} 条断点，可随时续翻）")
+                    warnings: warnings
+                }
+            }
+            attempt += 1
+            if is_cli {
+                let prompt_text = build_cli_translation_prompt(norm, shard, s_idx + 1, total_shards)
+                let cli_res: Option<str> = try {
+                    .Some(run_cli_translation(norm.translation_cli_command, prompt_text, tmp_dir, cancel)?)
+                } catch {
+                    e => {
+                        last_err = e.message
+                        .None
+                    }
+                }
+                if cli_res is .Some(raw_out) {
+                    let parsed: Option<Vec<TranslatedSegment>> = try {
+                        .Some(parse_cli_translation_response(raw_out, expected_ids)?)
+                    } catch {
+                        e => {
+                            last_err = e.message
+                            .None
+                        }
+                    }
+                    if parsed is .Some(items) {
+                        merge_translations(mut done, items)
+                        save_checkpoint(checkpoint_path, norm.target_language, fp, done) catch {
+                            e => warnings.push("保存翻译断点失败 ($checkpoint_path): $e")
+                        }
+                        shard_ok = true
+                    }
+                }
+            } else {
+                let req_json = build_chat_request_json(norm, shard, s_idx + 1, total_shards)
+                let resp_res: Option<str> = try { .Some(HttpTransport.post_json(url, norm.api_key, req_json)?) } catch {
+                    e => {
+                        last_err = e.message
+                        .None
+                    }
+                }
+                if resp_res is .Some(raw) {
+                    let parsed: Option<Vec<TranslatedSegment>> = try { .Some(parse_translation_response(raw, expected_ids)?) } catch {
+                        e => {
+                            last_err = e.message
+                            .None
+                        }
+                    }
+                    if parsed is .Some(items) {
+                        merge_translations(mut done, items)
+                        save_checkpoint(checkpoint_path, norm.target_language, fp, done) catch {
+                            e => warnings.push("保存翻译断点失败 ($checkpoint_path): $e")
+                        }
+                        shard_ok = true
+                    }
+                }
+            }
+            if !shard_ok && attempt < max_attempts {
+                let backoff_ms: i64 = (attempt * 250).to_i64()
+                std.time.sleep(std.time.millis(backoff_ms))
+            }
+        }
+        if !shard_ok {
+            return TranslationOutcome {
+                translations: done
+                total_segments: segments.len()
+                completed_segments: done.len()
+                resumed_from_checkpoint: resumed_count
+                completed: false
+                error_message: .Some("分片 ${s_idx + 1}/$total_shards 翻译失败（已保存 ${done.len()}/${segments.len()} 条断点，可随时续翻）: $last_err")
+                warnings: warnings
+            }
+        }
+    }
+    TranslationOutcome {
+        translations: done
+        total_segments: segments.len()
+        completed_segments: done.len()
+        resumed_from_checkpoint: resumed_count
+        completed: true
+        error_message: .None
+        warnings: warnings
+    }
+}
+
+pub fn test_translation_connection(
+    settings: Settings,
+    tmp_dir: str,
+    cancel: std.sync.Shared<std.sync.Atomic<u32>>,
+) -> str needs { HttpTransport, std.sys.Process, std.sys.Fs } fails { TranslateError } {
+    let norm = normalize_settings(settings)
+    if normalize_translation_backend(norm.translation_backend) == "cli" {
+        if norm.translation_cli_command.trim().is_empty() {
+            fail TranslateError { message: "外部 CLI 翻译命令不能为空" }
+        }
+        let out = run_cli_translation(norm.translation_cli_command, "Reply OK\n", tmp_dir, cancel)?
+        let snip = sanitize_error_snippet(out, 60)
+        if snip.is_empty() {
+            return "OK · CLI"
+        }
+        return "OK · CLI ($snip)"
+    }
+    test_api_connection(norm)?
 }

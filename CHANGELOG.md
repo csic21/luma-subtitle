@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.2.0 — 2026-12-31
+
+### Background execution, concurrency, managed tools, per-task overrides & CLI translation (Batch 2)
+- **Non-blocking background jobs**: Transcription, translation, batch runs, model/tool downloads, translation connection tests, and update check/install now run on a Blood `PoolTasks` worker. The window stays responsive, and the status bar shows the running job plus live task status. A **停止当前任务 / Stop Job** button cancels the job, aborts the in-flight child process (Windows children are tied to a Job Object so the helper cannot leave orphans), and keeps completed translation shards for resume.
+- **Real multi-task concurrency**: Batch transcribe, translate, pipeline, and retry-failed honor `max_concurrency` (clamped to 1..4) and run up to that many tasks in parallel, writing results back to the UI and `tasks.json`.
+- **One-click managed tool install**: 「环境就绪状态」 now has **一键安装 ffmpeg** and **一键安装 whisper-cli**. Windows downloads the verified GyanD ffmpeg essentials zip and the latest whisper.cpp Windows x64 zip, extracts them with hidden PowerShell `Expand-Archive` into the config `tools/` directory, and binds the discovered binary. macOS uses an existing Homebrew binary or `brew install`. Linux installs the BtbN static ffmpeg tarball into `tools/ffmpeg`; whisper.cpp publishes no official Linux binary, so Linux reuses an existing whisper-cli or Homebrew install and otherwise reports that limitation.
+- **Per-task overrides**: 「字幕与详情」 can override ASR engine, source language, target language, export format, and bilingual mode for one task. Empty means follow global settings. Overrides persist in `tasks.json` and older v2.1.4 task files still load.
+- **External CLI translation backend**: Settings can switch between OpenAI-compatible HTTP and an external CLI command. The command receives the shard prompt on stdin, or via a `{prompt_file}` argument, and prints translation JSON to stdout. Shard checkpoints and resume work for both backends, including the `translate` and `run` CLI commands. Windows launches the CLI through `luma-nowindow.exe`.
+
 ## 2.1.4 — 2026-12-31
 
 ### Bug Fixes & Reliability (Batch 1)

@@ -297,10 +297,23 @@ test "desktop ui CheckForUpdate updates state and banner" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, luma_desktop.Host.Memory, CompleteRemainingTransport, MockUpdateTransport } {
         let state = AppState { settings_path: "/cfg/settings.json" }
         handle_msg(mut state, Msg.CheckForUpdate)
-        assert state.update_has_new
+        assert state.busy
+        assert state.pending_bg is .Some(_)
+        let res = check_for_update()?
+        apply_bg_event(mut state, BgEvent.UpdateChecked {
+            ok: true
+            has_new: res.has_update
+            status: "发现新版本 v${res.latest_version}（当前 v${res.current_version}）"
+            notes: res.notes
+            release_url: res.release_url
+            asset: res.asset
+        })
+        apply_bg_event(mut state, BgEvent.JobFinished { cancelled: false, summary: "checked" })
+        assert !state.update_has_new
         assert state.update_status.contains("v2.2.0")
         assert state.update_notes == "Bug fixes and faster Blood startup"
         assert state.update_asset is .Some(_)
+        assert !state.busy
     }
 }
 
@@ -699,5 +712,225 @@ test "task queue persistence round-trips tasks cues translations and resets in-f
         // In-flight .Translating must be reset to .Pending after restart
         assert loaded[1].id == 4
         assert loaded[1].status == .Pending
+    }
+}
+
+
+test "per-task overrides resolve over global settings and empty values follow global" {
+    let base = normalize_settings(Settings {
+        asr_engine: "whisper"
+        whisper_language: "auto"
+        tinyasr_language: "en"
+        target_language: "简体中文"
+        export_format: "srt"
+        bilingual_mode: "translated_only"
+    })
+    let plain = MediaTask { id: 1, media_path: "/m/a.mp4", work_dir: "/m/.w1" }
+    let followed = resolve_task_settings(base, plain)
+    assert followed.asr_engine == "whisper"
+    assert followed.whisper_language == "auto"
+    assert followed.target_language == "简体中文"
+    assert followed.export_format == "srt"
+    assert followed.bilingual_mode == "translated_only"
+    assert !task_has_overrides(plain)
+
+    let custom = MediaTask {
+        id: 2
+        media_path: "/m/b.mp4"
+        work_dir: "/m/.w2"
+        override_asr_engine: "tinyasr"
+        override_source_language: "ja"
+        override_target_language: "English"
+        override_export_format: "vtt"
+        override_bilingual_mode: "bilingual_translated_first"
+    }
+    let eff = resolve_task_settings(base, custom)
+    assert eff.asr_engine == "tinyasr"
+    assert eff.whisper_language == "ja"
+    assert eff.tinyasr_language == "ja"
+    assert eff.target_language == "English"
+    assert eff.export_format == "vtt"
+    assert eff.bilingual_mode == "bilingual_translated_first"
+    assert task_has_overrides(custom)
+    // Global settings stay unchanged.
+    assert base.asr_engine == "whisper"
+    assert base.target_language == "简体中文"
+}
+
+test "tasks.json from v2.1.4 loads without override fields and overrides round-trip" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cfg") catch { _ => assert false }
+        let legacy = "{\"version\":1,\"next_task_id\":3,\"selected_task\":0,\"tasks\":[{\"id\":1,\"media_path\":\"/media/old.mp4\",\"source_kind\":\"video\",\"output_dir\":\"\",\"work_dir\":\"/media/.luma-work-1\",\"status\":\"done\",\"segments\":[],\"translations\":[],\"exported_path\":\"\",\"progress\":1.0,\"last_message\":\"ok\"},{\"id\":2,\"media_path\":\"/media/old2.mp4\",\"source_kind\":\"audio\",\"output_dir\":\"\",\"work_dir\":\"/media/.luma-work-2\",\"status\":\"pending\",\"segments\":[],\"translations\":[],\"exported_path\":\"\",\"progress\":0.0,\"last_message\":\"\"}]}"
+        std.sys.Fs.write_atomic("/cfg/tasks.json", std.bytes.of_str(legacy).view_of()) catch { _ => assert false }
+        let (loaded, next_id, sel) = load_task_queue("/cfg/tasks.json")
+        assert loaded.len() == 2
+        assert next_id == 3
+        assert sel == 0
+        assert loaded[0].media_path == "/media/old.mp4"
+        assert loaded[0].status == .Done
+        assert loaded[0].override_asr_engine == ""
+        assert loaded[0].override_source_language == ""
+        assert loaded[0].override_target_language == ""
+        assert loaded[0].override_export_format == ""
+        assert loaded[0].override_bilingual_mode == ""
+        assert !task_has_overrides(loaded[0])
+
+        loaded[1].override_asr_engine = "tinyasr"
+        loaded[1].override_source_language = "ko"
+        loaded[1].override_target_language = "日本語"
+        loaded[1].override_export_format = "ass"
+        loaded[1].override_bilingual_mode = "bilingual_source_first"
+        save_task_queue("/cfg/tasks.json", loaded, next_id, sel) catch { _ => assert false }
+        let (again, _, _) = load_task_queue("/cfg/tasks.json")
+        assert again.len() == 2
+        assert again[1].override_asr_engine == "tinyasr"
+        assert again[1].override_source_language == "ko"
+        assert again[1].override_target_language == "日本語"
+        assert again[1].override_export_format == "ass"
+        assert again[1].override_bilingual_mode == "bilingual_source_first"
+        assert again[0].override_asr_engine == ""
+    }
+}
+
+test "external CLI command splitter respects quotes and CLI translation output parsing" {
+    let parts = split_cli_command_args("python3 \"my translate.py\" {prompt_file} --flag 'two words'")
+    assert parts.len() == 5
+    assert parts[0] == "python3"
+    assert parts[1] == "my translate.py"
+    assert parts[2] == "{prompt_file}"
+    assert parts[3] == "--flag"
+    assert parts[4] == "two words"
+
+    let expected: Vec<u64> = [1, 2]
+    let items = parse_cli_translation_response("{\"items\":[{\"id\":1,\"text\":\"你好\"},{\"id\":2,\"text\":\"世界\"}]}", expected) catch {
+        e => { assert false; let empty: Vec<TranslatedSegment> = []; empty }
+    }
+    assert items.len() == 2
+    assert items[0].text == "你好"
+    assert items[1].id == 2
+
+    let arr = parse_cli_translation_response("[{\"id\":2,\"text\":\"B\"},{\"id\":1,\"text\":\"A\"}]", expected) catch {
+        e => { assert false; let empty: Vec<TranslatedSegment> = []; empty }
+    }
+    assert arr.len() == 2
+    assert arr[0].text == "A"
+    assert arr[1].text == "B"
+
+    let fenced = parse_cli_translation_response("```json\n{\"items\":[{\"id\":1,\"text\":\"一\"},{\"id\":2,\"text\":\"二\"}]}\n```", expected) catch {
+        e => { assert false; let empty: Vec<TranslatedSegment> = []; empty }
+    }
+    assert fenced.len() == 2
+    assert fenced[1].text == "二"
+
+    let openai = "{\"choices\":[{\"message\":{\"content\":\"{\\\"items\\\":[{\\\"id\\\":1,\\\"text\\\":\\\"甲\\\"},{\\\"id\\\":2,\\\"text\\\":\\\"乙\\\"}]}\"}}]}"
+    let wrapped = parse_cli_translation_response(openai, expected) catch {
+        e => { assert false; let empty: Vec<TranslatedSegment> = []; empty }
+    }
+    assert wrapped.len() == 2
+    assert wrapped[0].text == "甲"
+
+    let missing = try {
+        let _ = parse_cli_translation_response("{\"items\":[{\"id\":1,\"text\":\"only\"}]}", expected)?
+        false
+    } catch {
+        _ => true
+    }
+    assert missing
+}
+
+test "external CLI translation executes a mock command via stdin and prompt file" {
+    provide { std.sys.Host } {
+        let dir = "${temp_dir()}/luma-cli-test-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir) catch { _ => assert false }
+        let cancel = std.sync.Shared.new_atomic(0u32)
+        defer { std.sync.Shared.release_atomic(move cancel) }
+        let payload = "{\"items\":[{\"id\":1,\"text\":\"cli-ok\"}]}"
+        if std.os.target() is .Windows {
+            let script = "$dir\\mock-cli.cmd"
+            let body = "@echo off\r\nfindstr \"^\" >nul\r\necho $payload\r\n"
+            std.sys.Fs.write_atomic(script, std.bytes.of_str(body).view_of()) catch { _ => assert false }
+            let out = run_cli_translation("\"$script\"", "prompt text", dir, cancel) catch {
+                e => { assert false; "" }
+            }
+            assert out.contains("cli-ok")
+            let file_script = "$dir\\mock-cli-file.cmd"
+            let file_body = "@echo off\r\nif not exist \"%~1\" exit /b 3\r\necho $payload\r\n"
+            std.sys.Fs.write_atomic(file_script, std.bytes.of_str(file_body).view_of()) catch { _ => assert false }
+            let out2 = run_cli_translation("\"$file_script\" {prompt_file}", "prompt text", dir, cancel) catch {
+                e => { assert false; "" }
+            }
+            assert out2.contains("cli-ok")
+        } else {
+            let script = "$dir/mock-cli.sh"
+            let body = "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '$payload'\n"
+            std.sys.Fs.write_atomic(script, std.bytes.of_str(body).view_of()) catch { _ => assert false }
+            let chmod = std.sys.Command { program: "chmod", args: ["+x", script.clone()], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 10000000000 }
+            let _ = std.sys.Process.run_status(chmod) catch { _ => return }
+            let out = run_cli_translation(script, "prompt text", dir, cancel) catch {
+                e => { assert false; "" }
+            }
+            assert out.contains("cli-ok")
+            let parsed = parse_cli_translation_response(out, [1]) catch { _ => [] }
+            assert parsed.len() == 1
+            assert parsed[0].text == "cli-ok"
+
+            let file_script = "$dir/mock-cli-file.sh"
+            let file_body = "#!/bin/sh\ntest -s \"$1\" || exit 3\nprintf '%s\\n' '$payload'\n"
+            std.sys.Fs.write_atomic(file_script, std.bytes.of_str(file_body).view_of()) catch { _ => assert false }
+            let chmod2 = std.sys.Command { program: "chmod", args: ["+x", file_script.clone()], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 10000000000 }
+            let _ = std.sys.Process.run_status(chmod2) catch { _ => return }
+            let out2 = run_cli_translation("$file_script {prompt_file}", "prompt text", dir, cancel) catch {
+                e => { assert false; "" }
+            }
+            assert out2.contains("cli-ok")
+        }
+        let empty_failed = try {
+            let _ = run_cli_translation("   ", "x", dir, cancel)?
+            false
+        } catch {
+            _ => true
+        }
+        assert empty_failed
+    }
+}
+
+test "managed tool install paths and recursive binary lookup" {
+    assert managed_tool_subdir("/cfg/tools/", "ffmpeg") == "/cfg/tools/ffmpeg"
+    assert managed_tool_subdir("/cfg/tools", "whisper") == "/cfg/tools/whisper"
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tools/ffmpeg/ffmpeg-8.1.1-essentials_build/bin") catch { _ => assert false }
+        std.sys.Fs.write_atomic("/tools/ffmpeg/ffmpeg-8.1.1-essentials_build/bin/ffmpeg.exe", std.bytes.of_str("bin").view_of()) catch { _ => assert false }
+        std.sys.Fs.write_atomic("/tools/ffmpeg/readme.txt", std.bytes.of_str("x").view_of()) catch { _ => assert false }
+        let found = find_file_recursive("/tools/ffmpeg", "FFMPEG.EXE", 4)
+        assert found is .Some(_)
+        if found is .Some(p) {
+            assert p.contains("ffmpeg.exe")
+            assert p.contains("bin")
+        }
+        let missing = find_file_recursive("/tools/ffmpeg", "whisper-cli.exe", 4)
+        assert missing is .None
+        let shallow = find_file_recursive("/tools/ffmpeg", "ffmpeg.exe", 1)
+        assert shallow is .None
+    }
+}
+
+test "bounded concurrency pool honors cooperative cancellation flag" {
+    provide { std.tasks.PoolTasks } {
+        let flag = std.sync.Shared.new_atomic(0u32)
+        defer { std.sync.Shared.release_atomic(move flag) }
+        let all = count_concurrent_until_cancel(8, 3, 8, flag)
+        assert all == 8
+        assert !cancel_flag_is_set(flag)
+
+        cancel_flag_set(flag)
+        let none = count_concurrent_until_cancel(8, 4, 8, flag)
+        assert none == 0
+        cancel_flag_reset(flag)
+        assert !cancel_flag_is_set(flag)
+
+        let clamped = normalize_concurrency(0)
+        assert clamped == 1
+        assert normalize_concurrency(9) == 4
+        assert normalize_concurrency(3) == 3
     }
 }

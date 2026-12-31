@@ -77,6 +77,15 @@ pub struct Settings {
     pub custom_prompt: str = ""
     pub locale: str = "zh-CN"
     pub ui_theme: str = "light"
+    pub translation_backend: str = "http"
+    pub translation_cli_command: str = ""
+}
+
+pub fn normalize_translation_backend(raw: str) -> str {
+    match raw.trim().lower() {
+        "cli" | "external" | "command" => "cli"
+        _ => "http"
+    }
 }
 
 pub fn default_settings() -> Settings {
@@ -131,6 +140,8 @@ pub fn normalize_settings(s: Settings) -> Settings {
         custom_prompt: s.custom_prompt.trim().clone()
         locale: normalize_locale(s.locale)
         ui_theme: normalize_ui_theme(s.ui_theme)
+        translation_backend: normalize_translation_backend(s.translation_backend)
+        translation_cli_command: s.translation_cli_command.trim().clone()
     }
 }
 
@@ -192,6 +203,10 @@ pub fn settings_file_path() -> str needs { std.sys.Env } {
 
 pub fn tasks_file_path() -> str needs { std.sys.Env } {
     "${config_dir()}/tasks.json"
+}
+
+pub fn tools_dir() -> str needs { std.sys.Env } {
+    "${config_dir()}/tools"
 }
 
 pub fn parent_dir(path: str) -> Option<str> {

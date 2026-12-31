@@ -1,6 +1,6 @@
 namespace luma_subtitle
 
-pub const APP_VERSION: str = "2.1.4"
+pub const APP_VERSION: str = "2.2.0"
 pub const UPDATE_MANIFEST_URL: str = "https://github.com/csic21/luma-subtitle/releases/latest/download/update.json"
 pub const RELEASES_PAGE_URL: str = "https://github.com/csic21/luma-subtitle/releases"
 
@@ -39,7 +39,7 @@ pub struct UpdateCheckResult {
 
 /// Swappable update transport: production uses system curl (audited OS TLS),
 /// while unit tests inject deterministic manifests and payload bytes.
-pub service UpdateTransport default CurlUpdateTransport {
+pub shareable service UpdateTransport default CurlUpdateTransport {
     fn fetch_text(url: str) -> str fails { UpdateError }
     fn download_file(url: str, dest_path: str) fails { UpdateError }
 }
@@ -674,6 +674,10 @@ fn safe_asset_name(name: str) -> bool {
 /// Full flow: check -> download -> SHA-256 verify -> plan -> write helper -> launch helper.
 /// The caller must exit the app when `should_exit` is true so the helper can replace files.
 pub fn download_install_and_relaunch(updates_dir: str) -> InstallOutcome needs { UpdateTransport, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    download_install_and_relaunch_in(updates_dir, update_temp_root())
+}
+
+pub fn download_install_and_relaunch_in(updates_dir: str, tmp_root: str) -> InstallOutcome needs { UpdateTransport, std.sys.Fs, std.sys.Process } {
     let res = check_for_update() catch {
         e => return InstallOutcome { should_exit: false, message: "检查更新失败: ${e.message}", downloaded_path: "" }
     }
@@ -711,9 +715,9 @@ pub fn download_install_and_relaunch(updates_dir: str) -> InstallOutcome needs {
     }
     let pid = std.sys.Process.pid()
     let launched = if plan.kind == "windows" {
-        launch_windows_setup_update(pid, saved, plan)
+        launch_windows_setup_update_in(pid, saved, plan, tmp_root)
     } else {
-        let script_path = "${update_temp_root()}/luma-update-$pid.sh"
+        let script_path = "${strip_trailing_slashes(tmp_root)}/luma-update-$pid.sh"
         let script = if plan.kind == "linux" {
             linux_updater_script(pid, saved, plan, script_path)
         } else {
@@ -745,7 +749,7 @@ pub fn default_updates_dir() -> str needs { std.sys.Env } {
 /// downloaded, SHA-256 verified NSIS setup into TEMP and start it detached. The helper waits
 /// for this process to exit, runs `setup.exe /S /D=<install dir>` with CREATE_NO_WINDOW and
 /// relaunches the installed app. Returns false if the helper is unavailable.
-fn launch_windows_setup_update(pid: u32, setup: str, plan: InstallPlan) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn launch_windows_setup_update_in(pid: u32, setup: str, plan: InstallPlan, tmp_root: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     if !setup.lower().ends_with(".exe") {
         return false
     }
@@ -754,7 +758,7 @@ fn launch_windows_setup_update(pid: u32, setup: str, plan: InstallPlan) -> bool 
     if !(std.sys.Fs.exists(helper_src) catch { _ => false }) {
         return false
     }
-    let tmp = update_temp_root()
+    let tmp = strip_trailing_slashes(tmp_root)
     let helper_copy = "$tmp\\luma-nowindow-update-$pid.exe"
     let data = std.sys.Fs.read(helper_src) catch { _ => return false }
     std.sys.Fs.write(helper_copy, data) catch { _ => return false }

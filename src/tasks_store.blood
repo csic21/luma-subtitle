@@ -13,6 +13,11 @@ pub struct PersistedTask {
     pub exported_path: str = ""
     pub progress: f32 = 0.0
     pub last_message: str = ""
+    pub override_asr_engine: str = ""
+    pub override_source_language: str = ""
+    pub override_target_language: str = ""
+    pub override_export_format: str = ""
+    pub override_bilingual_mode: str = ""
 }
 
 @derive(std.Eq, std.Show, std.Json)
@@ -21,6 +26,38 @@ pub struct TaskQueueStore {
     pub next_task_id: u64 = 1
     pub selected_task: u64 = 0
     pub tasks: Vec<PersistedTask> = []
+}
+
+/// Resolve effective settings for a single task by layering any non-empty per-task overrides
+/// over the global Settings. Empty override strings inherit the global value.
+pub fn resolve_task_settings(base: Settings, task: MediaTask) -> Settings {
+    let eff = normalize_settings(base)
+    if !task.override_asr_engine.trim().is_empty() {
+        eff.asr_engine = asr_engine_key(asr_engine_from_str(task.override_asr_engine))
+    }
+    if !task.override_source_language.trim().is_empty() {
+        let src_lang = task.override_source_language.trim().clone()
+        eff.whisper_language = src_lang.clone()
+        eff.tinyasr_language = src_lang.lower()
+    }
+    if !task.override_target_language.trim().is_empty() {
+        eff.target_language = task.override_target_language.trim().clone()
+    }
+    if !task.override_export_format.trim().is_empty() {
+        eff.export_format = export_format_ext(export_format_from_str(task.override_export_format))
+    }
+    if !task.override_bilingual_mode.trim().is_empty() {
+        eff.bilingual_mode = bilingual_mode_key(bilingual_mode_from_str(task.override_bilingual_mode))
+    }
+    eff
+}
+
+pub fn task_has_overrides(task: MediaTask) -> bool {
+    !task.override_asr_engine.trim().is_empty()
+        || !task.override_source_language.trim().is_empty()
+        || !task.override_target_language.trim().is_empty()
+        || !task.override_export_format.trim().is_empty()
+        || !task.override_bilingual_mode.trim().is_empty()
 }
 
 pub fn task_status_to_str(st: TaskStatus) -> str {
@@ -69,6 +106,11 @@ pub fn save_task_queue(
             exported_path: t.exported_path.clone()
             progress: t.progress
             last_message: t.last_message.clone()
+            override_asr_engine: t.override_asr_engine.clone()
+            override_source_language: t.override_source_language.clone()
+            override_target_language: t.override_target_language.clone()
+            override_export_format: t.override_export_format.clone()
+            override_bilingual_mode: t.override_bilingual_mode.clone()
         })
     }
     let store = TaskQueueStore {
@@ -114,6 +156,11 @@ pub fn load_task_queue(path: str) -> (Vec<MediaTask>, u64, u64) needs { std.sys.
             exported_path: p.exported_path.clone()
             progress: p.progress
             last_message: msg
+            override_asr_engine: p.override_asr_engine.clone()
+            override_source_language: p.override_source_language.clone()
+            override_target_language: p.override_target_language.clone()
+            override_export_format: p.override_export_format.clone()
+            override_bilingual_mode: p.override_bilingual_mode.clone()
         })
     }
     let next_id = if store.next_task_id > max_id { store.next_task_id } else { max_id + 1 }

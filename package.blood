@@ -1,6 +1,6 @@
 Package {
     name: "luma_subtitle"
-    version: "2.1.4"
+    version: "2.2.0"
     entry: "luma_subtitle.main"
     windows: Windows { icon: "packaging/icons/icon.ico", product: "Luma Subtitle", description: "Luma Subtitle" }
     ffi: Ffi {
