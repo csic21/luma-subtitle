@@ -849,14 +849,14 @@ test "external CLI translation executes a mock command via stdin and prompt file
             let script = "$dir\\mock-cli.cmd"
             let body = "@echo off\r\nfindstr \"^\" >nul\r\necho $payload\r\n"
             std.sys.Fs.write_atomic(script, std.bytes.of_str(body).view_of()) catch { _ => assert false }
-            let out = run_cli_translation("\"$script\"", "prompt text", dir, cancel) catch {
+            let out = run_cli_translation("cmd /D /C \"\"$script\"\"", "prompt text", dir, cancel) catch {
                 e => { assert false; "" }
             }
             assert out.contains("cli-ok")
             let file_script = "$dir\\mock-cli-file.cmd"
             let file_body = "@echo off\r\nif not exist \"%~1\" exit /b 3\r\necho $payload\r\n"
             std.sys.Fs.write_atomic(file_script, std.bytes.of_str(file_body).view_of()) catch { _ => assert false }
-            let out2 = run_cli_translation("\"$file_script\" {prompt_file}", "prompt text", dir, cancel) catch {
+            let out2 = run_cli_translation("cmd /D /C \"\"$file_script\" {prompt_file}\"", "prompt text", dir, cancel) catch {
                 e => { assert false; "" }
             }
             assert out2.contains("cli-ok")
