@@ -65,7 +65,6 @@ Section "${APPNAME}" SecMain
   SectionIn RO
   SetOutPath "$INSTDIR"
   File "${STAGE}\luma_subtitle.exe"
-  File "${STAGE}\tinyasr-cli.exe"
   File "${STAGE}\luma-nowindow.exe"
   File "${STAGE}\icon.ico"
   File "${STAGE}\README.md"

@@ -321,14 +321,12 @@ pub fn sync_settings_from_fields(mut state: AppState) {
     })
 }
 
-pub fn tinyasr_status_summary(configured_bin: str, configured_dir: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let resolved = resolve_tinyasr_bin(configured_bin)
-    let bin_found = std.sys.Fs.exists(resolved) catch { _ => false }
+pub fn tinyasr_status_summary(_configured_bin: str, configured_dir: str) -> str needs { NativeAsrSys, std.sys.Env, std.sys.Fs } {
     let dir = if configured_dir.trim().is_empty() { default_tinyasr_model_dir() } else { configured_dir.trim().clone() }
     let vad_ok = std.sys.Fs.exists(tinyasr_vad_file_path(dir)) catch { _ => false }
-    let bin_label = if bin_found { "已就绪 ($resolved)" } else { "将从 PATH 查找 ($resolved)" }
+    let bin_label = if native_tinyasr_available() { "内置原生引擎 · 已就绪（模型常驻缓存）" } else { "不可用" }
     let vad_label = if vad_ok { "VAD 已就绪" } else { "尚未下载模型" }
-    "tinyasr-cli: $bin_label · 模型目录: $dir ($vad_label)"
+    "TinyASR: $bin_label · 模型目录: $dir ($vad_label)"
 }
 
 fn str_list_contains(list: [str], want: str) -> bool {
@@ -360,14 +358,14 @@ fn collect_installed_tinyasr_ids(settings: Settings) -> Vec<str> needs { std.sys
     out
 }
 
-fn refresh_env_state(mut state: AppState) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+fn refresh_env_state(mut state: AppState) needs { NativeAsrSys, std.sys.Env, std.sys.Fs, std.sys.Process } {
     state.tinyasr_bin_status = tinyasr_status_summary(state.settings.tinyasr_bin_path, state.settings.tinyasr_model_dir)
     state.env_report = check_environment_status(state.settings)
     state.installed_whisper_ids = collect_installed_whisper_ids(state.settings)
     state.installed_tinyasr_ids = collect_installed_tinyasr_ids(state.settings)
 }
 
-pub fn init_app_state() -> AppState needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn init_app_state() -> AppState needs { NativeAsrSys, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let path = settings_file_path()
     let t_path = tasks_file_path()
     let loaded = load_settings(path)
@@ -696,7 +694,7 @@ fn export_task_to_dir(mut state: AppState, idx: u64) -> bool needs { std.sys.Fs 
     true
 }
 
-fn run_transcribe_for_task(mut state: AppState, idx: u64) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+fn run_transcribe_for_task(mut state: AppState, idx: u64) -> bool needs { NativeAsrSys, std.sys.Env, std.sys.Process, std.sys.Fs } {
     if idx >= state.tasks.len() {
         return false
     }
@@ -832,7 +830,7 @@ fn queue_bg(mut state: AppState, label: str, move req: BgRequest) -> bool {
     true
 }
 
-pub fn apply_bg_event(mut state: AppState, move ev: BgEvent) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn apply_bg_event(mut state: AppState, move ev: BgEvent) needs { NativeAsrSys, std.sys.Env, std.sys.Fs, std.sys.Process } {
     match ev {
         .Log(line) => {
             push_log(mut state, "[bg] $line")
@@ -844,7 +842,10 @@ pub fn apply_bg_event(mut state: AppState, move ev: BgEvent) needs { std.sys.Env
             if find_task_index_by_id(state.tasks, task_id) is .Some(idx) {
                 state.tasks[idx].status = status
                 state.tasks[idx].progress = progress
-                state.tasks[idx].last_message = message
+                state.tasks[idx].last_message = message.clone()
+                if state.busy {
+                    state.status_banner = message
+                }
             }
         }
         .TaskTranscribed { task_id, segments, message } => {
@@ -956,7 +957,7 @@ pub fn apply_bg_event(mut state: AppState, move ev: BgEvent) needs { std.sys.Env
     }
 }
 
-pub fn handle_msg(mut state: AppState, move msg: Msg) needs { luma_desktop.Host, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, HttpTransport, UpdateTransport } {
+pub fn handle_msg(mut state: AppState, move msg: Msg) needs { NativeAsrSys, luma_desktop.Host, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, HttpTransport, UpdateTransport } {
     match move msg {
         Msg.SwitchTab(tab) => {
             if state.active_tab == 1 && tab != 1 {
@@ -2412,20 +2413,19 @@ fn draw_models_tab(state: AppState, mut v: ui.View<Msg>, pal: LumaPalette, loc: 
         mut v,
         "env-card",
         tr(loc, "运行环境检测", "Environment Readiness"),
-        tr(loc, "实时检查 ffmpeg、whisper-cli、tinyasr-cli 与本地模型就绪状态", "Live status of ffmpeg, whisper-cli, tinyasr-cli, and downloaded models"),
+        tr(loc, "实时检查 ffmpeg、内置 ASR 引擎（TinyASR / Whisper）与本地模型就绪状态", "Live status of ffmpeg, built-in ASR engines (TinyASR / Whisper), and downloaded models"),
         pal,
     ) { mut v =>
         draw_env_row(mut v, "env-ff", "ffmpeg", env.ffmpeg_ok, env.ffmpeg_detail, pal, loc)
-        draw_env_row(mut v, "env-wb", "whisper-cli", env.whisper_bin_ok, env.whisper_bin_detail, pal, loc)
+        draw_env_row(mut v, "env-wb", tr(loc, "Whisper 内置引擎", "Whisper Built-in"), env.whisper_bin_ok, env.whisper_bin_detail, pal, loc)
         let wm_det = if env.whisper_model_detail.trim().is_empty() { tr(loc, "未绑定模型文件", "No model file bound") } else { env.whisper_model_detail.clone() }
         draw_env_row(mut v, "env-wm", tr(loc, "Whisper 模型", "Whisper Model"), env.whisper_model_ok, wm_det, pal, loc)
-        draw_env_row(mut v, "env-ta", "tinyasr-cli", env.tinyasr_bin_ok, env.tinyasr_bin_detail, pal, loc)
+        draw_env_row(mut v, "env-ta", tr(loc, "TinyASR 内置引擎", "TinyASR Built-in"), env.tinyasr_bin_ok, env.tinyasr_bin_detail, pal, loc)
         let ta_det = "${tr(loc, "已安装语言包", "Installed packs")}: ${env.tinyasr_packs_installed}"
         draw_env_row(mut v, "env-tavad", tr(loc, "TinyASR 模型 / VAD", "TinyASR Models / VAD"), env.tinyasr_vad_ok && env.tinyasr_packs_installed > 0, ta_det, pal, loc)
         v.row("env-acts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             luma_btn_secondary(mut v, "btn-env-refresh", tr(loc, "重新检测环境", "Re-check Environment"), pal, Msg.RefreshEnvironment)
             luma_btn_primary(mut v, "btn-inst-ff", tr(loc, "一键安装 ffmpeg", "Install ffmpeg"), pal, Msg.InstallManagedTool("ffmpeg"))
-            luma_btn_primary(mut v, "btn-inst-wb", tr(loc, "一键安装 whisper-cli", "Install whisper-cli"), pal, Msg.InstallManagedTool("whisper-cli"))
         }
     }
 
@@ -2519,7 +2519,7 @@ fn draw_logs_tab(state: AppState, mut v: ui.View<Msg>, pal: LumaPalette, loc: st
     }
 }
 
-pub fn run_gui() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, luma_desktop.Host, HttpTransport, UpdateTransport } {
+pub fn run_gui() -> u8 needs { NativeAsrSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, luma_desktop.Host, HttpTransport, UpdateTransport } {
     let state = init_app_state()
     {
         let req_ch = std.sync.Channel.unbounded<BgRequest>()

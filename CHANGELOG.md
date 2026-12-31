@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.3.0 — 2026-12-31
+
+### In-process native TinyASR & Whisper integration (zero ASR subprocesses)
+- **Built-in Telegram TinyASR (`native/luma_tinyasr`)**: Compiled `vendor/tinyasr` into a Rust `staticlib` linked directly into `luma_subtitle` via Blood C FFI (`src/native_asr.blood`), with `panic = "unwind"` + `catch_unwind` guards at every FFI boundary so Rust panics can never abort the GUI.
+- **Built-in Whisper (`native/luma_whisper`)**: Integrated `ggml-org/whisper.cpp v1.8.3` as a single merged static library linked directly into `luma_subtitle` on macOS ARM64 (Metal embedded shaders + Accelerate), Windows x86_64, and Linux x86_64 — eliminating external `whisper-cli` and `tinyasr-cli` binaries across all three platforms (including Linux where no official `whisper-cli` prebuilt exists).
+- **Warm in-memory model caching**: Both built-in engines cache their loaded model weights across batch jobs so multi-video queues no longer reload weights between files.
+- **Live transcription progress (0%–100%) & cooperative cancellation**: Both engines report real-time progress via atomic counters polled by `worker.blood` (displayed in task progress bars and the bottom status bar) and honor cooperative cancel flags cleanly without killing child processes.
+- **Cleaner single-binary packaging**: Removed standalone `tinyasr-cli` from macOS `.dmg`, Windows NSIS `setup.exe`, and Linux `.tar.gz`; Environment Readiness now reports both **TinyASR** and **Whisper** as built-in and ready out of the box.
+
 ## 2.2.0 — 2026-12-31
 
 ### Background execution, concurrency, managed tools, per-task overrides & CLI translation (Batch 2)

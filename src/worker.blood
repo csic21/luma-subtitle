@@ -89,7 +89,7 @@ fn bg_transcribe_one(
     ctx: BgContext,
     sink: std.sync.Sink<BgEvent>,
     cancel: std.sync.Shared<std.sync.Atomic<u32>>,
-) -> Option<Vec<SubtitleSegment>> needs { std.sys.Process, std.sys.Fs } {
+) -> Option<Vec<SubtitleSegment>> needs { std.tasks.Tasks, NativeAsrSys, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     if cancel_flag_is_set(cancel) {
         return .None
     }
@@ -120,14 +120,54 @@ fn bg_transcribe_one(
         return .None
     }
     let engine_label = match asr_engine_from_str(eff.asr_engine) {
-        .TinyAsr => "Telegram TinyASR"
-        .Whisper => "whisper-cli"
+        .TinyAsr => "内置 TinyASR"
+        .Whisper => "内置 Whisper"
     }
-    send_evt(sink, .TaskStatusUpdate { task_id: task.id, status: .Transcribing, progress: 0.45, message: "正在调用 $engine_label 离线转写..." })
-    let segs_res: Result<Vec<SubtitleSegment>, str> = try {
-        .Ok(transcribe_wav_cancellable(eff, wav_path, out_prefix, ctx.home_dir, ctx.cfg_dir, cancel)?)
-    } catch {
-        e => .Err(e.message)
+    send_evt(sink, .TaskStatusUpdate { task_id: task.id, status: .Transcribing, progress: 0.25, message: "正在使用 $engine_label 离线转写... 0%" })
+    let native_cancel = native_u32_new(if cancel_flag_is_set(cancel) { 1u32 } else { 0u32 })
+    let native_progress = native_u32_new(0u32)
+    let done_flag = std.sync.Shared.new_atomic(0u32)
+    let res_ch = std.sync.Channel.unbounded<Result<Vec<SubtitleSegment>, str>>()
+    let res_tx = res_ch.sink()
+    defer {
+        native_u32_free(native_cancel)
+        native_u32_free(native_progress)
+        std.sync.Shared.release_atomic(move done_flag)
+        std.sync.Sink.release(move res_tx)
+        std.sync.Channel.release(move res_ch)
+    }
+    std.tasks.for_n_unordered(2u64, 2u64, { role =>
+        if role == 0u64 {
+            let r: Result<Vec<SubtitleSegment>, str> = try {
+                .Ok(transcribe_wav_native_with_progress(eff, wav_path, ctx.cfg_dir, native_cancel, native_progress)?)
+            } catch {
+                e => .Err(e.message)
+            }
+            done_flag.with({ a => a.store(1u32, .SeqCst) })
+            let _ = res_tx.try_send(move r)
+        } else {
+            let last_pct: u32 = 0u32
+            while done_flag.with({ a => a.load(.SeqCst) }) == 0u32 {
+                if cancel_flag_is_set(cancel) {
+                    native_u32_store(native_cancel, 1u32)
+                }
+                let pct = native_u32_load(native_progress)
+                if pct != last_pct {
+                    last_pct = pct
+                    let p_f32: f32 = 0.25f32 + 0.70f32 * (pct.to_f32() / 100.0f32)
+                    send_evt(sink, .TaskStatusUpdate {
+                        task_id: task.id
+                        status: .Transcribing
+                        progress: p_f32
+                        message: "正在使用 $engine_label 离线转写... ${pct}%"
+                    })
+                }
+                std.sys.Clock.sleep(std.time.millis(120i64))
+            }
+        }
+    })
+    let segs_res: Result<Vec<SubtitleSegment>, str> = res_ch.try_recv() catch {
+        _ => .Err("内置转写引擎未返回结果")
     }
     match segs_res {
         .Ok(segs) => {
@@ -241,7 +281,7 @@ pub fn run_bg_worker_loop(
     req_rx: std.sync.Receiver<BgRequest>,
     evt_sink: std.sync.Sink<BgEvent>,
     cancel: std.sync.Shared<std.sync.Atomic<u32>>,
-) needs { std.tasks.Tasks, HttpTransport, UpdateTransport, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+) needs { std.tasks.Tasks, NativeAsrSys, HttpTransport, UpdateTransport, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let running = true
     while running {
         let req_opt: Option<BgRequest> = try {

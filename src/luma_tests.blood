@@ -186,7 +186,7 @@ test "translation chunking saves checkpoint and resumes cleanly from failure" {
 }
 
 test "desktop ui state handles file picker import cue edit and export with Host.Memory" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, luma_desktop.Host.Memory, CompleteRemainingTransport, MockUpdateTransport } {
+    provide { NativeAsrSys, std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, luma_desktop.Host.Memory, CompleteRemainingTransport, MockUpdateTransport } {
         let srt_path = "/media/demo.srt"
         let out_path = "/media/demo.ass"
         std.sys.Fs.make_dir_all("/media")?
@@ -294,7 +294,7 @@ test "mock update check download and sha256 verification flow" {
 }
 
 test "desktop ui CheckForUpdate updates state and banner" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, luma_desktop.Host.Memory, CompleteRemainingTransport, MockUpdateTransport } {
+    provide { NativeAsrSys, std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, luma_desktop.Host.Memory, CompleteRemainingTransport, MockUpdateTransport } {
         let state = AppState { settings_path: "/cfg/settings.json" }
         handle_msg(mut state, Msg.CheckForUpdate)
         assert state.busy
@@ -932,5 +932,54 @@ test "bounded concurrency pool honors cooperative cancellation flag" {
         assert clamped == 1
         assert normalize_concurrency(9) == 4
         assert normalize_concurrency(3) == 3
+    }
+}
+
+test "native tinyasr and whisper engines report available" {
+    provide { NativeAsrSys } {
+        assert(native_tinyasr_available())
+        assert(native_whisper_available())
+        native_asr_clear_caches()
+    }
+}
+
+test "native tinyasr and whisper handle missing models cleanly" {
+    provide { NativeAsrSys } {
+        let ta = native_tinyasr_transcribe_wav("/nonexistent/tinyasr", "/nonexistent.wav", "zh", 0u64, 0u64)
+        assert(ta is .Err(_))
+        let wh = native_whisper_transcribe_wav("/nonexistent/ggml.bin", "/nonexistent.wav", "en", 1i32, 0u64, 0u64)
+        assert(wh is .Err(_))
+    }
+}
+
+test "native tinyasr and whisper respect pre-set cancel flag" {
+    provide { NativeAsrSys } {
+        let cancel = native_u32_new(1u32)
+        let prog = native_u32_new(0u32)
+        defer {
+            native_u32_free(cancel)
+            native_u32_free(prog)
+        }
+        let ta = native_tinyasr_transcribe_wav("/nonexistent", "/nonexistent.wav", "en", cancel, prog)
+        match ta {
+            .Err(msg) => assert(msg == "Cancelled")
+            .Ok(_) => assert(false)
+        }
+        let wh = native_whisper_transcribe_wav("/nonexistent.bin", "/nonexistent.wav", "en", 1i32, cancel, prog)
+        match wh {
+            .Err(msg) => assert(msg == "Cancelled")
+            .Ok(_) => assert(false)
+        }
+    }
+}
+
+test "environment status reports both built-in native ASR engines ready" {
+    provide { NativeAsrSys, std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        let s = default_settings()
+        let rep = check_environment_status(s)
+        assert(rep.tinyasr_bin_ok)
+        assert(rep.whisper_bin_ok)
+        assert(rep.tinyasr_bin_detail.contains("内置引擎"))
+        assert(rep.whisper_bin_detail.contains("内置引擎"))
     }
 }

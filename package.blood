@@ -1,12 +1,27 @@
 Package {
     name: "luma_subtitle"
-    version: "2.2.0"
+    version: "2.3.0"
     entry: "luma_subtitle.main"
     windows: Windows { icon: "packaging/icons/icon.ico", product: "Luma Subtitle", description: "Luma Subtitle" }
     ffi: Ffi {
-        symbols: ["luma_win_*"]
-        common: Link { c_sources: ["packaging/win/win_app.c"], c_flags: ["-std=c11"] }
-        windows: Link { libs: ["kernel32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+        symbols: ["luma_win_*", "luma_tinyasr_*", "luma_whisper_*"]
+        common: Link {
+            c_sources: ["packaging/win/win_app.c"]
+            c_flags: ["-std=c11"]
+            lib_dirs: ["native/lib"]
+            libs: ["luma_tinyasr", "luma_whisper"]
+        }
+        linux: Link {
+            libs: ["stdc++", "m", "pthread", "dl"]
+        }
+        macos: Link {
+            libs: ["c++"]
+            frameworks: ["Accelerate", "Metal", "MetalKit", "Foundation"]
+        }
+        windows: Link {
+            libs: ["kernel32", "ntdll", "ws2_32", "bcrypt", "userenv", "advapi32"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
     }
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }

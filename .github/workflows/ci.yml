@@ -43,7 +43,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld
+          sudo apt-get install -y clang lld cmake ninja-build
 
       - name: Prepare persistent macOS environment
         if: runner.os == 'macOS'
@@ -131,7 +131,7 @@ jobs:
           Write-Host "--- PATH entries mentioning mingw/msys/llvm/strawberry ---"
           ($env:PATH -split ';') | Where-Object { $_ -match '(?i)mingw|msys|llvm|strawberry' }
 
-      - name: Set up Rust toolchain (for tinyasr-cli)
+      - name: Set up Rust toolchain (for native luma_tinyasr)
         uses: dtolnay/rust-toolchain@stable
 
       - name: Verify macOS Rust toolchain
@@ -149,29 +149,36 @@ jobs:
           cargo --version
           rustc --version
 
-      - name: Test & Build tinyasr-cli (zero-dependency Rust wrapper)
+      - name: Cache native ASR static libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            native/lib
+            native/whisper.cpp
+            native/luma_tinyasr/target
+          key: ${{ runner.os }}-${{ runner.arch }}-native-asr-v1-${{ hashFiles('native/luma_tinyasr/**', 'native/luma_whisper/**', 'scripts/build-native-asr.*') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-native-asr-v1-
+
+      - name: Test & Build native ASR static libraries (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          # Git Bash puts /usr/bin/link.exe (coreutils) ahead of MSVC link.exe.
-          if [ "${RUNNER_OS}" = "Windows" ]; then
-            MSVC_LINK="$(find "/c/Program Files/Microsoft Visual Studio" "/c/Program Files (x86)/Microsoft Visual Studio" -type f -iname link.exe 2>/dev/null | grep -i '/bin/Hostx64/x64/link.exe' | head -n 1 || true)"
-            if [ -z "$MSVC_LINK" ]; then
-              echo "MSVC link.exe not found"
-              exit 1
-            fi
-            export PATH="$(dirname "$MSVC_LINK"):$PATH"
-            echo "Using MSVC linker: $MSVC_LINK"
+          if [ "${RUNNER_OS}" = "macOS" ] && [ -d "/opt/homebrew/bin" ]; then
+            export PATH="/opt/homebrew/bin:$PATH"
           fi
-          cargo test --manifest-path tools/tinyasr-cli/Cargo.toml --offline
-          cargo build --manifest-path tools/tinyasr-cli/Cargo.toml --release --offline
-          if [ "${RUNNER_OS}" = "Windows" ]; then
-            ./tools/tinyasr-cli/target/release/tinyasr-cli.exe --version
-            ./tools/tinyasr-cli/target/release/tinyasr-cli.exe --help >/dev/null
-          else
-            ./tools/tinyasr-cli/target/release/tinyasr-cli --version
-            ./tools/tinyasr-cli/target/release/tinyasr-cli --help >/dev/null
-          fi
+          cargo test --manifest-path native/luma_tinyasr/Cargo.toml --offline
+          bash scripts/build-native-asr.sh
+
+      - name: Test & Build native ASR static libraries (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & cargo test --manifest-path native/luma_tinyasr/Cargo.toml --offline
+          if ($LASTEXITCODE -ne 0) { throw "cargo test luma_tinyasr failed" }
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-native-asr.ps1
       - name: Check, Test & Build
         shell: bash
         run: |
@@ -205,8 +212,7 @@ jobs:
           rm -rf dmg-stage dist
           mkdir -p "dmg-stage/$APP/Contents/MacOS" "dmg-stage/$APP/Contents/Resources" dist
           cp "${{ matrix.bin }}" "dmg-stage/$APP/Contents/MacOS/luma_subtitle"
-          cp "tools/tinyasr-cli/target/release/tinyasr-cli" "dmg-stage/$APP/Contents/MacOS/tinyasr-cli"
-          chmod +x "dmg-stage/$APP/Contents/MacOS/luma_subtitle" "dmg-stage/$APP/Contents/MacOS/tinyasr-cli"
+          chmod +x "dmg-stage/$APP/Contents/MacOS/luma_subtitle"
           cp packaging/AppIcon.icns "dmg-stage/$APP/Contents/Resources/AppIcon.icns"
           python3 - "$VERSION" "dmg-stage/$APP/Contents/Info.plist" <<'PY'
           import plistlib, sys
@@ -286,7 +292,6 @@ jobs:
           codesign --verify --deep --strict "$MNT/$APP"
           plutil -p "$MNT/$APP/Contents/Info.plist"
           "$MNT/$APP/Contents/MacOS/luma_subtitle" version
-          "$MNT/$APP/Contents/MacOS/tinyasr-cli" --version
           printf '1\n00:00:00,500 --> 00:00:02,000\nHello DMG\n\n' > smoke_in.srt
           "$MNT/$APP/Contents/MacOS/luma_subtitle" convert smoke_in.srt smoke_out.vtt
           grep -q "WEBVTT" smoke_out.vtt
@@ -335,7 +340,7 @@ jobs:
           & $makensis /VERSION | Out-Host
           Remove-Item -Recurse -Force dist, stage -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
-          Copy-Item "${{ matrix.bin }}", "tools/tinyasr-cli/target/release/tinyasr-cli.exe", "luma-nowindow.exe", "packaging/icons/icon.ico", "README.md", "README.zh-CN.md", "CHANGELOG.md" -Destination stage/
+          Copy-Item "${{ matrix.bin }}", "luma-nowindow.exe", "packaging/icons/icon.ico", "README.md", "README.zh-CN.md", "CHANGELOG.md" -Destination stage/
           $tag = "${{ steps.meta.outputs.tag }}"
           if (-not $tag) { $tag = "v" + (Select-String -Path package.blood -Pattern '^\s*version: "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value }
           $version = $tag.TrimStart('v')
@@ -358,7 +363,7 @@ jobs:
           Write-Host "installer exit code: $($p.ExitCode)"
           for ($i = 0; $i -lt 60 -and -not (Test-Path -LiteralPath (Join-Path $dir "Uninstall.exe")); $i++) { Start-Sleep -Milliseconds 500 }
           Get-ChildItem -LiteralPath $dir | Format-Table Name, Length
-          foreach ($f in "luma_subtitle.exe", "tinyasr-cli.exe", "luma-nowindow.exe", "icon.ico", "Uninstall.exe") {
+          foreach ($f in "luma_subtitle.exe", "luma-nowindow.exe", "icon.ico", "Uninstall.exe") {
             if (-not (Test-Path -LiteralPath (Join-Path $dir $f))) { throw "installed file missing: $f" }
           }
           $PY = if (Get-Command python -ErrorAction SilentlyContinue) { "python" } else { "python3" }

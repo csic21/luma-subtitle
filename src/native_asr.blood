@@ -1,0 +1,180 @@
+namespace luma_subtitle
+
+pub shareable extern service NativeAsrSys {
+    priv fn tinyasr_is_available() -> i32 = "luma_tinyasr_is_available"
+    priv fn tinyasr_clear_cache() = "luma_tinyasr_clear_cache"
+    priv fn tinyasr_free_str(ptr: u64) = "luma_tinyasr_free_str"
+    priv fn tinyasr_str_len(ptr: u64) -> u64 = "luma_tinyasr_str_len"
+    priv fn tinyasr_str_copy(ptr: u64, mut dst: [u8]) -> u64 = "luma_tinyasr_str_copy"
+    priv fn tinyasr_u32_new(initial: u32) -> u64 = "luma_tinyasr_u32_new"
+    priv fn tinyasr_u32_load(ptr: u64) -> u32 = "luma_tinyasr_u32_load"
+    priv fn tinyasr_u32_store(ptr: u64, val: u32) = "luma_tinyasr_u32_store"
+    priv fn tinyasr_u32_free(ptr: u64) = "luma_tinyasr_u32_free"
+    priv fn tinyasr_transcribe_wav(
+        @ptr model_dir: [u8],
+        @ptr wav_path: [u8],
+        @ptr language: [u8],
+        cancel_ptr: u64,
+        progress_ptr: u64,
+        mut out_srt: u64,
+        mut out_err: u64,
+    ) -> i32 = "luma_tinyasr_transcribe_wav"
+
+    priv fn whisper_is_available() -> i32 = "luma_whisper_is_available"
+    priv fn whisper_clear_cache() = "luma_whisper_clear_cache"
+    priv fn whisper_free_str(ptr: u64) = "luma_whisper_free_str"
+    priv fn whisper_str_len(ptr: u64) -> u64 = "luma_whisper_str_len"
+    priv fn whisper_str_copy(ptr: u64, mut dst: [u8]) -> u64 = "luma_whisper_str_copy"
+    priv fn whisper_transcribe_wav(
+        @ptr model_path: [u8],
+        @ptr wav_path: [u8],
+        @ptr language: [u8],
+        threads: i32,
+        cancel_ptr: u64,
+        progress_ptr: u64,
+        mut out_srt: u64,
+        mut out_err: u64,
+    ) -> i32 = "luma_whisper_transcribe_wav"
+}
+
+priv fn to_c_bytes(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = std.Vec.with_capacity(raw.len() + 1u64)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        out.push(if b == 0u8 { 32u8 } else { b })
+    }
+    out.push(0u8)
+    out
+}
+
+priv fn read_tinyasr_cstr_and_free(ptr: u64) -> str needs { NativeAsrSys } {
+    if ptr == 0u64 {
+        return ""
+    }
+    let len = NativeAsrSys.tinyasr_str_len(ptr)
+    if len == 0u64 {
+        NativeAsrSys.tinyasr_free_str(ptr)
+        return ""
+    }
+    let buf: Vec<u8> = std.Vec.filled(len, 0u8)
+    let copied = NativeAsrSys.tinyasr_str_copy(ptr, mut buf)
+    NativeAsrSys.tinyasr_free_str(ptr)
+    let trimmed = if copied < len { buf.slice(0u64, copied) } else { buf }
+    std.text.from_utf8(trimmed) catch { _ => "" }
+}
+
+priv fn read_whisper_cstr_and_free(ptr: u64) -> str needs { NativeAsrSys } {
+    if ptr == 0u64 {
+        return ""
+    }
+    let len = NativeAsrSys.whisper_str_len(ptr)
+    if len == 0u64 {
+        NativeAsrSys.whisper_free_str(ptr)
+        return ""
+    }
+    let buf: Vec<u8> = std.Vec.filled(len, 0u8)
+    let copied = NativeAsrSys.whisper_str_copy(ptr, mut buf)
+    NativeAsrSys.whisper_free_str(ptr)
+    let trimmed = if copied < len { buf.slice(0u64, copied) } else { buf }
+    std.text.from_utf8(trimmed) catch { _ => "" }
+}
+
+pub fn native_tinyasr_available() -> bool needs { NativeAsrSys } {
+    NativeAsrSys.tinyasr_is_available() != 0i32
+}
+
+pub fn native_whisper_available() -> bool needs { NativeAsrSys } {
+    NativeAsrSys.whisper_is_available() != 0i32
+}
+
+pub fn native_asr_clear_caches() needs { NativeAsrSys } {
+    NativeAsrSys.tinyasr_clear_cache()
+    NativeAsrSys.whisper_clear_cache()
+}
+
+pub fn native_u32_new(initial: u32) -> u64 needs { NativeAsrSys } {
+    NativeAsrSys.tinyasr_u32_new(initial)
+}
+
+pub fn native_u32_load(ptr: u64) -> u32 needs { NativeAsrSys } {
+    NativeAsrSys.tinyasr_u32_load(ptr)
+}
+
+pub fn native_u32_store(ptr: u64, val: u32) needs { NativeAsrSys } {
+    NativeAsrSys.tinyasr_u32_store(ptr, val)
+}
+
+pub fn native_u32_free(ptr: u64) needs { NativeAsrSys } {
+    NativeAsrSys.tinyasr_u32_free(ptr)
+}
+
+pub fn native_tinyasr_transcribe_wav(
+    model_dir: str,
+    wav_path: str,
+    language: str,
+    cancel_ptr: u64,
+    progress_ptr: u64,
+) -> Result<str, str> needs { NativeAsrSys } {
+    let md = to_c_bytes(model_dir)
+    let wp = to_c_bytes(wav_path)
+    let lg = to_c_bytes(language)
+    let out_srt: u64 = 0u64
+    let out_err: u64 = 0u64
+    let rc = NativeAsrSys.tinyasr_transcribe_wav(
+        md.view_of(),
+        wp.view_of(),
+        lg.view_of(),
+        cancel_ptr,
+        progress_ptr,
+        mut out_srt,
+        mut out_err,
+    )
+    let srt = read_tinyasr_cstr_and_free(out_srt)
+    let err = read_tinyasr_cstr_and_free(out_err)
+    if rc == 0i32 {
+        .Ok(srt)
+    } else if rc == 2i32 {
+        .Err("Cancelled")
+    } else if !err.is_empty() {
+        .Err(err)
+    } else {
+        .Err("TinyASR failed with code $rc")
+    }
+}
+
+pub fn native_whisper_transcribe_wav(
+    model_path: str,
+    wav_path: str,
+    language: str,
+    threads: i32,
+    cancel_ptr: u64,
+    progress_ptr: u64,
+) -> Result<str, str> needs { NativeAsrSys } {
+    let mp = to_c_bytes(model_path)
+    let wp = to_c_bytes(wav_path)
+    let lg = to_c_bytes(language)
+    let out_srt: u64 = 0u64
+    let out_err: u64 = 0u64
+    let rc = NativeAsrSys.whisper_transcribe_wav(
+        mp.view_of(),
+        wp.view_of(),
+        lg.view_of(),
+        threads,
+        cancel_ptr,
+        progress_ptr,
+        mut out_srt,
+        mut out_err,
+    )
+    let srt = read_whisper_cstr_and_free(out_srt)
+    let err = read_whisper_cstr_and_free(out_err)
+    if rc == 0i32 {
+        .Ok(srt)
+    } else if rc == 2i32 {
+        .Err("Cancelled")
+    } else if !err.is_empty() {
+        .Err(err)
+    } else {
+        .Err("Whisper failed with code $rc")
+    }
+}
